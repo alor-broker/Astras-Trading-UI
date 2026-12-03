@@ -9,6 +9,8 @@
   "Less": "less",
   "MoreOrEqual": "more or equal",
   "LessOrEqual": "less or equal",
+  "editOrder": "Edit order",
+  "cancelOrder": "Cancel order",
   "position": "Pos.",
   "MOEX": "Moscow Exchange",
   "priceLabel": "Price",

@@ -1,458 +1,179 @@
-﻿import {
-  BaseExtension,
-  ChartContext
-} from "./base.extension";
-import {
-  Observable,
-  Subscription,
-  switchMap,
-  take,
-  TeardownLogic
-} from "rxjs";
-import {
-  inject,
-  Injectable
-} from "@angular/core";
-import {
-  debounceTime,
-  defaultIfEmpty,
-  map,
-  startWith
-} from "rxjs/operators";
-import {
-  IChartWidgetApi,
-  IOrderLineAdapter
-} from "@terminal-widgets-lib/assets/charting_library/charting_library";
+import {inject, Injectable} from '@angular/core';
+import {combineLatest, defaultIfEmpty, map, Observable, startWith, Subscription, switchMap, take} from 'rxjs';
 import {DASHBOARD_CONTEXT_SERVICE} from '@terminal-core-lib/features/dashboard/services/dashboard-context-service.types';
-import {PortfolioSubscriptionsService} from "@terminal-core-lib/features/portfolios/services/portfolio-subscriptions";
-import {OrdersDialogService} from "@terminal-core-lib/features/orders/services/orders-dialog.service";
-import {TranslatorService} from "@terminal-core-lib/features/translations/services/translator.service";
+import {PortfolioSubscriptionsService} from '@terminal-core-lib/features/portfolios/services/portfolio-subscriptions';
+import {OrdersDialogService} from '@terminal-core-lib/features/orders/services/orders-dialog.service';
+import {TranslatorService} from '@terminal-core-lib/features/translations/services/translator.service';
 import {TranslatorFn} from '@terminal-core-lib/features/translations/services/translator-service.types';
-import {InstrumentKey} from "@terminal-core-lib/common/types/instrument.types";
-import {LineMarkerPosition} from '@terminal-widgets-lib/widgets/tech-chart/widget-settings.types';
-import {
-  Order,
-  StopOrder
-} from '@terminal-core-lib/features/portfolios/types/order.types';
+import {Order, StopOrder} from '@terminal-core-lib/features/portfolios/types/order.types';
 import {OrderType} from '@terminal-core-lib/features/orders/types/orders.types';
-import {ThemeColors} from '@terminal-core-lib/features/themes/themes.types';
+import {OrderCommandResult} from '@terminal-core-lib/features/orders/types/new-order.types';
 import {Side} from '@terminal-core-lib/common/types/side.types';
-import {
-  EditOrderDialogParams,
-  OrderFormType
-} from '@terminal-core-lib/features/orders/services/orders-dialog-service.types';
-import {Condition} from '@terminal-core-lib/common/types/condition.types';
+import {EditOrderDialogParams, OrderFormType} from '@terminal-core-lib/features/orders/services/orders-dialog-service.types';
 import {ConditionHelper} from '@terminal-core-lib/common/utils/condition.helper';
-import {StopMarketOrderEdit} from '@terminal-core-lib/features/orders/types/edit-order.types';
 import {MathHelper} from '@terminal-core-lib/common/utils/math.helper';
 import {ConfirmableOrderCommandsService} from '@terminal-core-lib/features/orders/services/confirmable-order-commands.service';
-
-class OrdersState {
-  readonly limitOrders = new Map<string, IOrderLineAdapter>();
-
-  readonly stopOrders = new Map<string, IOrderLineAdapter>();
-
-  private readonly tearDown = new Subscription();
-
-  constructor() {
-    this.tearDown.add(() => this.clear());
-  }
-
-  destroy(): void {
-    this.tearDown.unsubscribe();
-  }
-
-  clear(): void {
-    this.clearOrders(this.limitOrders);
-    this.clearOrders(this.stopOrders);
-  }
-
-  onDestroy(teardown: TeardownLogic): void {
-    this.tearDown.add(teardown);
-  }
-
-  private clearOrders(orders: Map<string, IOrderLineAdapter>): void {
-    orders.forEach(value => {
-      try {
-        value.remove();
-      } catch { /* empty */
-      }
-    });
-
-    orders.clear();
-  }
-}
+import {BaseExtension, ChartContext} from './base.extension';
+import {LineMarkerPosition} from '../widget-settings.types';
+import {TradingLine} from './trading-lines-overlay';
 
 @Injectable()
 export class OrdersDisplayExtension extends BaseExtension {
-  private readonly currentDashboardService = inject(DASHBOARD_CONTEXT_SERVICE);
-
-  private readonly portfolioSubscriptionsService = inject(PortfolioSubscriptionsService);
-
-  private readonly orderCommandService = inject(ConfirmableOrderCommandsService);
-
-  private readonly ordersDialogService = inject(OrdersDialogService);
-
-  private readonly translatorService = inject(TranslatorService);
-
-  private ordersState: OrdersState | null = null;
-
-  private drawOrdersSub: Subscription | null = null;
+  private readonly dashboard = inject(DASHBOARD_CONTEXT_SERVICE);
+  private readonly portfolios = inject(PortfolioSubscriptionsService);
+  private readonly commands = inject(ConfirmableOrderCommandsService);
+  private readonly dialogs = inject(OrdersDialogService);
+  private readonly translations = inject(TranslatorService);
+  private subscription?: Subscription;
 
   apply(context: ChartContext): void {
-    if (!(context.settings.showPosition ?? true)) {
+    this.destroyState();
+    if (!(context.settings.showOrders ?? true)) {
       return;
     }
 
-    this.drawOrdersSub?.unsubscribe();
+    let displayed = new Set<string>();
+    const orders$ = this.dashboard.selectedPortfolio$.pipe(
+      switchMap(({portfolio, exchange}) => combineLatest({
+        limits: this.portfolios.getOrdersSubscription(portfolio, exchange).pipe(
+          map(data => data.allOrders.filter(order => order.type === OrderType.Limit)),
+          startWith([])
+        ),
+        stops: this.portfolios.getStopOrdersSubscription(portfolio, exchange).pipe(
+          map(data => data.allOrders),
+          startWith([])
+        )
+      }).pipe(startWith({limits: [], stops: []})))
+    );
 
-    this.drawOrdersSub = this.translatorService.getTranslator('tech-chart/tech-chart')
-      .subscribe(translator => {
-        this.ordersState?.destroy();
-        this.ordersState = new OrdersState();
-
-        this.ordersState.onDestroy(this.drawOrders(context, translator));
+    this.subscription = combineLatest({
+      orders: orders$,
+      translate: this.translations.getTranslator('tech-chart/tech-chart')
+    }).subscribe(({orders, translate}) => {
+      const current = new Set<string>();
+      for (const order of [...orders.limits, ...orders.stops]) {
+        if ((order.status !== 'working' && order.status !== 'rejected')
+          || order.targetInstrument.symbol !== context.settings.symbol
+          || order.targetInstrument.exchange !== context.settings.exchange) {
+          continue;
+        }
+        const line = this.makeLine(context, translate, order);
+        current.add(line.id);
+        context.lines.setLine(line);
+      }
+      displayed.forEach(id => {
+        if (!current.has(id)) {
+          context.lines.removeLine(id);
+        }
       });
-  }
-
-  update(context: ChartContext): void {
-    this.apply(context);
+      displayed = current;
+    });
+    this.subscription.add(() => displayed.forEach(id => context.lines.removeLine(id)));
   }
 
   destroyState(): void {
-    this.drawOrdersSub?.unsubscribe();
-    this.ordersState?.destroy();
+    this.subscription?.unsubscribe();
   }
 
-  private drawOrders(context: ChartContext, translator: TranslatorFn): TeardownLogic {
-    const tearDown = new Subscription();
-
-    const chartApi = this.getChartApi(context);
-    tearDown.add(this.setupOrdersUpdate(
-      chartApi,
-      this.getLimitOrdersStream(context.settings as InstrumentKey),
-      this.ordersState!.limitOrders,
-      (order, orderLineAdapter) => {
-        this.fillOrderBaseParameters(
-          order, orderLineAdapter,
-          context.theme.themeColors,
-          context.settings.ordersLineMarkerPosition ?? LineMarkerPosition.Right
-        );
-        this.fillLimitOrder(
-          order,
-          orderLineAdapter,
-          translator,
-          context);
-      }
-    ));
-
-    tearDown.add(this.setupOrdersUpdate(
-      chartApi,
-      this.getStopOrdersStream(context.settings as InstrumentKey),
-      this.ordersState!.stopOrders,
-      (order, orderLineAdapter) => {
-        this.fillOrderBaseParameters(
-          order,
-          orderLineAdapter,
-          context.theme.themeColors,
-          context.settings.ordersLineMarkerPosition ?? LineMarkerPosition.Right
-        );
-        this.fillStopOrder(
-          order,
-          orderLineAdapter,
-          translator,
-          context
-        );
-      }
-    ));
-
-    return tearDown;
-  }
-
-  private setupOrdersUpdate<T extends Order>(
-    chartApi: IChartWidgetApi,
-    data$: Observable<T[]>,
-    state: Map<string, IOrderLineAdapter>,
-    fillOrderLine: (order: T, orderLineAdapter: IOrderLineAdapter) => void): TeardownLogic {
-    const removeItem = (itemKey: string): void => {
-      try {
-        state.get(itemKey)?.remove();
-      } catch { /* empty */
-      }
-
-      state.delete(itemKey);
+  private makeLine(context: ChartContext, translate: TranslatorFn, order: Order | StopOrder): TradingLine {
+    const stop = 'triggerPrice' in order ? order : undefined;
+    const colors = context.theme.themeColors;
+    const isBuy = order.side === Side.Buy;
+    const condition = stop && ConditionHelper.getConditionTypeByString(stop.conditionType);
+    const stopLimit = order.type === OrderType.StopLimit;
+    const typeLabel = stop ? (stopLimit ? 'stopLimit' : 'stopMarket') : 'limit';
+    const tooltip = [translate([isBuy ? 'buy' : 'sell']), translate([typeLabel])].join(' ')
+      + (condition != null ? ' (' + translate([condition]) + ')' : '');
+    const dialog: EditOrderDialogParams = {
+      orderId: order.id,
+      orderType: stop ? OrderFormType.Stop : OrderFormType.Limit,
+      instrumentKey: order.targetInstrument,
+      portfolioKey: order.ownedPortfolio,
+      initialValues: {}
     };
 
-    return data$.subscribe(
-      orders => {
-        Array.from(state.keys()).forEach(orderId => {
-          if (!orders.find(o => o.id === orderId)) {
-            removeItem(orderId);
-          }
-        });
-
-        orders.forEach(order => {
-          const existingOrderLine = state.get(order.id);
-          if (order.status !== 'working' && order.status !== 'rejected') {
-            if (existingOrderLine) {
-              removeItem(order.id);
-            }
-
-            return;
-          }
-
-          if (!existingOrderLine) {
-            const orderLine = chartApi.createOrderLine();
-            fillOrderLine(order, orderLine);
-            state.set(order.id, orderLine);
-          }
-        });
-      }
-    );
-  }
-
-  private getLimitOrdersStream(instrumentKey: InstrumentKey): Observable<Order[]> {
-    return this.currentDashboardService.selectedPortfolio$.pipe(
-      switchMap(portfolio => this.portfolioSubscriptionsService.getOrdersSubscription(portfolio.portfolio, portfolio.exchange)),
-      map(orders => orders.allOrders.filter(o => o.type === OrderType.Limit)),
-      debounceTime(100),
-      map(orders => orders.filter(o => o.targetInstrument.symbol === instrumentKey.symbol && o.targetInstrument.exchange === instrumentKey.exchange)),
-      startWith([])
-    );
-  }
-
-  private getStopOrdersStream(instrumentKey: InstrumentKey): Observable<StopOrder[]> {
-    return this.currentDashboardService.selectedPortfolio$.pipe(
-      switchMap(portfolio => this.portfolioSubscriptionsService.getStopOrdersSubscription(portfolio.portfolio, portfolio.exchange)),
-      map(orders => orders.allOrders),
-      debounceTime(100),
-      map(orders => orders.filter(o => o.targetInstrument.symbol === instrumentKey.symbol && o.targetInstrument.exchange === instrumentKey.exchange)),
-      startWith([])
-    );
-  }
-
-  private fillOrderBaseParameters(
-    order: Order,
-    orderLineAdapter:
-    IOrderLineAdapter,
-    themeColors: ThemeColors,
-    position: LineMarkerPosition
-  ): void {
-    orderLineAdapter
-      .setQuantity((order.qtyBatch - (order.filledQtyBatch ?? 0)).toString())
-      .setQuantityBackgroundColor(themeColors.componentBackground)
-      .setQuantityTextColor(themeColors.chartPrimaryTextColor)
-      .setQuantityBorderColor(themeColors.primaryColor)
-      .setBodyBorderColor(themeColors.primaryColor)
-      .setBodyBackgroundColor(themeColors.componentBackground)
-      .setLineStyle(2)
-      .setLineColor(themeColors.primaryColor)
-      .setCancelButtonBackgroundColor(themeColors.componentBackground)
-      .setCancelButtonBorderColor('transparent')
-      .setCancelButtonIconColor(themeColors.primaryColor)
-      .setBodyTextColor(order.side === Side.Buy ? themeColors.buyColor : themeColors.sellColor)
-      .setLineLength(this.getMarkerLineLengthPercent(position), "percentage")
-    ;
-  }
-
-  private fillLimitOrder(
-    order: Order,
-    orderLineAdapter: IOrderLineAdapter,
-    translator: TranslatorFn,
-    context: ChartContext
-  ): void {
-    const getEditCommand = (): EditOrderDialogParams => ({
-      orderId: order.id,
-      orderType: OrderFormType.Limit,
-      instrumentKey: order.targetInstrument,
-      portfolioKey: order.ownedPortfolio,
-      initialValues: {}
-    } as EditOrderDialogParams);
-
-    orderLineAdapter.setText('L')
-      .setTooltip(`${translator([order.side === Side.Buy ? 'buy' : 'sell'])} ${translator(['limit'])}`)
-      .setPrice(order.price)
-      .onCancel(() => this.orderCommandService.cancelOrders([{
-          orderId: order.id,
-          portfolio: order.ownedPortfolio.portfolio,
-          exchange: order.targetInstrument.exchange,
-          orderType: order.type
-        }]).pipe(
-          take(1)
-        ).subscribe()
-      )
-      .onModify(() => this.ordersDialogService.openEditOrderDialog(getEditCommand()))
-      .onMove(() => {
-          if (context.settings.orders?.editWithoutConfirmation ?? false) {
-            const newPrice = orderLineAdapter.getPrice();
-            if (newPrice === order.price) {
-              return;
-            }
-
-            this.editLimitOrderPrice(order, newPrice, () => orderLineAdapter.setPrice(order.price));
-          } else {
-            const params = {
-              ...getEditCommand(),
-              cancelCallback: (): IOrderLineAdapter => orderLineAdapter.setPrice(order.price)
-            };
-
-            params.initialValues = {
-              ...params.initialValues,
-              price: orderLineAdapter.getPrice(),
-              hasPriceChanged: orderLineAdapter.getPrice() !== order.price
-            };
-            this.ordersDialogService.openEditOrderDialog(params);
-          }
-        }
-      );
-  }
-
-  private fillStopOrder(
-    order: StopOrder,
-    orderLineAdapter: IOrderLineAdapter,
-    translator: TranslatorFn,
-    context: ChartContext
-  ): void {
-    const conditionType: Condition = ConditionHelper.getConditionTypeByString(order.conditionType)!;
-    const orderText = 'S'
-      + (order.type === OrderType.StopLimit ? 'L' : 'M')
-      + ' '
-      + (ConditionHelper.getConditionSign(conditionType) as string);
-
-    const orderTooltip = translator([order.side === Side.Buy ? 'buy' : 'sell'])
-      + ' '
-      + translator([order.type === OrderType.StopLimit ? 'stopLimit' : 'stopMarket'])
-      + ' ('
-      + translator([(conditionType as Condition | null) ?? ''])
-      + ')';
-
-    const getEditCommand = (): EditOrderDialogParams => ({
-      orderId: order.id,
-      orderType: OrderFormType.Stop,
-      instrumentKey: order.targetInstrument,
-      portfolioKey: order.ownedPortfolio,
-      initialValues: {}
-    } as EditOrderDialogParams);
-
-    orderLineAdapter
-      .setText(orderText)
-      .setTooltip(orderTooltip)
-      .setPrice(order.triggerPrice)
-      .onCancel(() => this.orderCommandService.cancelOrders([{
-          orderId: order.id,
-          portfolio: order.ownedPortfolio.portfolio,
-          exchange: order.targetInstrument.exchange,
-          orderType: order.type
-        }]).pipe(
-          take(1)
-        ).subscribe()
-      )
-      .onModify(() => this.ordersDialogService.openEditOrderDialog(getEditCommand()))
-      .onMove(() => {
-          if (context.settings.orders?.editWithoutConfirmation ?? false) {
-            const newPrice = orderLineAdapter.getPrice();
-            if (newPrice === order.triggerPrice) {
-              return;
-            }
-
-            this.editStopOrderPrice(order, newPrice, () => orderLineAdapter.setPrice(order.triggerPrice));
-          } else {
-            const params = {
-              ...getEditCommand(),
-              cancelCallback: (): IOrderLineAdapter => orderLineAdapter.setPrice(order.triggerPrice)
-            };
-
-            params.initialValues = {
-              ...params.initialValues,
-              price: orderLineAdapter.getPrice(),
-              hasPriceChanged: orderLineAdapter.getPrice() !== order.price
-            };
-            this.ordersDialogService.openEditOrderDialog(params);
-          }
-        }
-      );
-  }
-
-  private getMarkerLineLengthPercent(position: LineMarkerPosition | undefined): number {
-    switch (position) {
-      case LineMarkerPosition.Left:
-        return 90;
-      case LineMarkerPosition.Middle:
-        return 40;
-      default:
-        return 10;
-    }
-  }
-
-  private editLimitOrderPrice(order: Order, newPrice: number, cancelCallback: () => void): void {
-    this.orderCommandService.submitLimitOrderEdit(
-      {
-        orderId: order.id,
-        side: order.side,
-        quantity: order.qtyBatch - (order.filledQtyBatch ?? 0),
-        price: newPrice,
-        instrument: order.targetInstrument,
-        allowMargin: true
-      },
-      order.ownedPortfolio
-    ).pipe(
-      take(1),
-      defaultIfEmpty(null)
-    ).subscribe(result => {
-      if (result === null) {
-        cancelCallback();
-      }
-    });
-  }
-
-  private editStopOrderPrice(order: StopOrder, newPrice: number, cancelCallback: () => void): void {
-    const editOrder: StopMarketOrderEdit = {
-      orderId: order.id,
-      side: order.side,
+    return {
+      id: [order.ownedPortfolio.exchange, order.ownedPortfolio.portfolio, order.type, order.id].join('/'),
+      price: stop?.triggerPrice ?? order.price,
+      text: stop ? ((stopLimit ? 'SL' : 'SM') + (condition != null ? ' ' + (ConditionHelper.getConditionSign(condition) ?? '') : '')) : 'L',
       quantity: order.qtyBatch - (order.filledQtyBatch ?? 0),
-      condition: ConditionHelper.getConditionTypeByString(order.conditionType)!,
-      triggerPrice: newPrice,
-      instrument: order.targetInstrument,
-      allowMargin: true
+      markerPosition: context.settings.ordersLineMarkerPosition ?? LineMarkerPosition.Right,
+      lineColor: colors.primaryColor,
+      background: colors.componentBackground,
+      textColor: isBuy ? colors.buyColor : colors.sellColor,
+      quantityBackground: colors.componentBackground,
+      quantityBorder: colors.primaryColor,
+      quantityColor: colors.chartPrimaryTextColor,
+      order: {
+        tooltip,
+        editLabel: translate(['editOrder']),
+        cancelLabel: translate(['cancelOrder']),
+        edit: () => this.dialogs.openEditOrderDialog(dialog),
+        cancel: () => this.commands.cancelOrders([{
+          orderId: order.id,
+          portfolio: order.ownedPortfolio.portfolio,
+          exchange: order.targetInstrument.exchange,
+          orderType: order.type
+        }]).pipe(take(1)).subscribe(),
+        move: (price, restore) => this.moveOrder(order, dialog, context.settings.orders?.editWithoutConfirmation ?? false, price, restore)
+      }
     };
+  }
 
-    if (order.type === OrderType.StopMarket) {
-      this.orderCommandService.submitStopMarketOrderEdit(
-        editOrder,
-        order.ownedPortfolio
-      ).pipe(
-        take(1),
-        defaultIfEmpty(null)
-      ).subscribe(result => {
-        if (result === null) {
-          cancelCallback();
-        }
-      });
+  private moveOrder(
+    order: Order | StopOrder,
+    dialog: EditOrderDialogParams,
+    withoutConfirmation: boolean,
+    price: number,
+    restore: () => void
+  ): void {
+    const stop = 'triggerPrice' in order ? order : undefined;
+    const stopLimit = order.type === OrderType.StopLimit;
+    const values: EditOrderDialogParams['initialValues'] = {hasPriceChanged: true};
+    if (stop) {
+      values.triggerPrice = price;
+      if (stopLimit) {
+        values.price = MathHelper.round(order.price + (price - stop.triggerPrice), Math.max(
+          MathHelper.getPrecision(order.price), MathHelper.getPrecision(stop.triggerPrice), MathHelper.getPrecision(price)
+        ));
+      }
+    } else {
+      values.price = price;
+    }
 
+    if (!withoutConfirmation) {
+      this.dialogs.openEditOrderDialog({...dialog, initialValues: values, cancelCallback: restore, onSubmitFailed: restore});
       return;
     }
 
-    if (order.type === OrderType.StopLimit) {
-      this.orderCommandService.submitStopLimitOrderEdit({
-          ...editOrder,
-          price: MathHelper.round(
-            order.price! - (order.triggerPrice - newPrice),
-            Math.max(
-              MathHelper.getPrecision(order.price),
-              MathHelper.getPrecision(order.triggerPrice),
-              MathHelper.getPrecision(newPrice)
-            )
-          )
-        },
-        order.ownedPortfolio
-      ).pipe(
-        take(1),
-        defaultIfEmpty(null)
-      ).subscribe(result => {
-        if (result === null) {
-          cancelCallback();
-        }
-      });
+    const edit = {
+      orderId: order.id,
+      side: order.side,
+      quantity: order.qtyBatch - (order.filledQtyBatch ?? 0),
+      instrument: order.targetInstrument,
+      allowMargin: true
+    };
+    let result$: Observable<OrderCommandResult>;
+    if (!stop) {
+      result$ = this.commands.submitLimitOrderEdit({...edit, price}, order.ownedPortfolio);
+    } else {
+      const condition = ConditionHelper.getConditionTypeByString(stop.conditionType);
+      if (condition == null) {
+        restore();
+        return;
+      }
+      const stopEdit = {...edit, triggerPrice: price, condition};
+      result$ = stopLimit
+        ? this.commands.submitStopLimitOrderEdit({...stopEdit, price: values.price!}, order.ownedPortfolio)
+        : this.commands.submitStopMarketOrderEdit(stopEdit, order.ownedPortfolio);
     }
+    result$.pipe(take(1), defaultIfEmpty(null)).subscribe({
+      next: result => {
+        if (result?.isSuccess !== true) {
+          restore();
+        }
+      },
+      error: restore
+    });
   }
 }

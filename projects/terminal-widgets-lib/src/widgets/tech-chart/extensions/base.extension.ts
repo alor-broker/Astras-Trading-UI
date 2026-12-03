@@ -4,17 +4,17 @@ import {
   IChartingLibraryWidget,
   IChartWidgetApi
 } from '@terminal-widgets-lib/assets/charting_library';
+import {TradingLinesOverlay} from './trading-lines-overlay';
 
 export interface ChartContext {
   settings: TechChartWidgetSettings;
   theme: ThemeSettings;
   host: IChartingLibraryWidget;
+  lines: TradingLinesOverlay;
 }
 
 export abstract class BaseExtension {
   abstract apply(context: ChartContext): void;
-
-  abstract update(context: ChartContext): void;
 
   abstract destroyState(): void;
 

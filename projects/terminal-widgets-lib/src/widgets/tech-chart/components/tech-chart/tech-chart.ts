@@ -5,6 +5,7 @@ import {
   DestroyRef,
   DOCUMENT,
   ElementRef,
+  ErrorHandler,
   inject,
   input,
   OnDestroy,
@@ -40,6 +41,7 @@ import {InstrumentSearchService} from "../../services/instrument-search.service"
 import {SearchButtonHelper} from "../../utils/search-button.helper";
 
 import {TradesDisplayExtension} from "../../extensions/trades-display.extension";
+import {TradingLinesOverlay} from '../../extensions/trading-lines-overlay';
 import {ChartContext} from "../../extensions/base.extension";
 import {PositionDisplayExtension} from "../../extensions/position-display.extension";
 import {OrdersDisplayExtension} from "../../extensions/orders-display.extension";
@@ -123,6 +125,8 @@ interface ExtendedSettings {
 
 interface ChartState {
   widget: IChartingLibraryWidget;
+  lines?: TradingLinesOverlay;
+  subscriptions: Subscription;
 }
 
 interface ChartLayoutState {
@@ -174,6 +178,8 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
 
   private readonly settingsService = inject(WidgetSettingsService);
 
+  private readonly errorHandler = inject(ErrorHandler);
+
   private readonly techChartDatafeedService = inject(TechChartDatafeedService);
 
   private readonly themeService = inject(ThemeService);
@@ -218,6 +224,8 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
 
   private chartState?: ChartState;
 
+  private chartRevision = 0;
+
   private settings$!: Observable<ExtendedSettings>;
 
   private chartEventSubscriptions: {
@@ -233,35 +241,38 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
 
   private translateFn!: (key: string[], params?: HashMap) => string;
 
-  private intervalChangeSub?: Subscription;
-
-  private symbolChangeSub?: Subscription;
-
   private fullscreenChangeSub?: Subscription;
-
-  private isChartFocused = false;
 
   ngOnInit(): void {
     this.initSettingsStream();
   }
 
   ngOnDestroy(): void {
-    if (this.chartState) {
-      try {
-        this.clearChartEventsSubscription(this.chartState.widget);
-        this.intervalChangeSub?.unsubscribe();
-        this.symbolChangeSub?.unsubscribe();
-        this.fullscreenChangeSub?.unsubscribe();
-        this.ordersDisplayExtension.destroyState();
-        this.positionDisplayExtension.destroyState();
-        this.tradesDisplayExtension.destroyState();
-        this.chartState.widget.remove();
-      } catch {
-        // Ignore cleanup errors from the embedded chart widget.
-      }
-    }
-
+    this.disposeChart();
     this.techChartDatafeedService.clear();
+  }
+
+  private clearExtensions(): void {
+    this.ordersDisplayExtension.destroyState();
+    this.positionDisplayExtension.destroyState();
+    this.tradesDisplayExtension.destroyState();
+    this.chartState?.lines?.destroy();
+    if (this.chartState) {
+      this.chartState.lines = undefined;
+    }
+  }
+
+  private disposeChart(): void {
+    const state = this.chartState;
+    if (!state) {
+      return;
+    }
+    this.clearExtensions();
+    this.clearChartEventsSubscription(state.widget);
+    state.subscriptions.unsubscribe();
+    this.fullscreenChangeSub?.unsubscribe();
+    this.chartState = undefined;
+    state.widget.remove();
   }
 
   ngAfterViewInit(): void {
@@ -270,7 +281,8 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
       distinctUntilChanged((previous, current) => {
         return (
           previous.widgetSettings.symbol === current.widgetSettings.symbol &&
-          previous.widgetSettings.exchange === current.widgetSettings.exchange
+          previous.widgetSettings.exchange === current.widgetSettings.exchange &&
+          previous.widgetSettings.instrumentGroup === current.widgetSettings.instrumentGroup
         );
       }),
     );
@@ -308,7 +320,7 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     ).subscribe(x => {
       this.translateFn = x.translator;
       this.createChart(
-        x.settings.widgetSettings,
+        x.settings,
         x.theme,
         x.timezoneConverter,
         x.exchanges,
@@ -353,6 +365,7 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
         settings1.guid == settings2.guid &&
         settings1.symbol == settings2.symbol &&
         settings1.exchange == settings2.exchange &&
+        settings1.instrumentGroup == settings2.instrumentGroup &&
         settings1.chartLayout == settings2.chartLayout &&
         settings1.badgeColor == settings2.badgeColor
       );
@@ -360,43 +373,51 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
   }
 
   private createChart(
-    settings: TechChartWidgetSettings,
+    current: ExtendedSettings,
     theme: ThemeSettings,
     timezoneConverter: TimezoneConverter,
     exchanges: MarketExchange[],
     deviceInfo: DeviceInfo,
     forceRecreate = false): void {
+    const chartContainer = this.chartContainer()?.nativeElement;
+    if (!chartContainer) {
+      return;
+    }
+    const settings = current.widgetSettings;
+    const selectedInstrumentSymbol = SyntheticInstrumentsHelper.isSyntheticInstrument(settings.symbol)
+      ? settings.symbol
+      : this.toTvSymbol(settings as InstrumentKey);
+    const revision = ++this.chartRevision;
+    const applyExtensions = (widget: IChartingLibraryWidget): void => {
+      if (this.chartState?.widget !== widget || revision !== this.chartRevision) {
+        return;
+      }
+      this.clearExtensions();
+      const lines = new TradingLinesOverlay(chartContainer, widget, current.instrument.minstep);
+      this.chartState.lines = lines;
+      const context: ChartContext = {settings, theme, host: widget, lines};
+      this.positionDisplayExtension.apply(context);
+      this.ordersDisplayExtension.apply(context);
+      this.tradesDisplayExtension.apply(context);
+    };
+
     if (this.chartState) {
       if (forceRecreate) {
-        this.intervalChangeSub?.unsubscribe();
-        this.symbolChangeSub?.unsubscribe();
-        this.fullscreenChangeSub?.unsubscribe();
-        this.chartState.widget.remove();
+        this.disposeChart();
       } else {
-        this.chartState.widget.activeChart().setSymbol(
-          SyntheticInstrumentsHelper.isSyntheticInstrument(settings.symbol) ? settings.symbol : this.toTvSymbol(settings as InstrumentKey),
-          () => {
-            const extensionsContext = this.createExtensionContext(settings, theme);
-            this.positionDisplayExtension.update(extensionsContext);
-            this.ordersDisplayExtension.update(extensionsContext);
-            this.tradesDisplayExtension.update(extensionsContext);
+        const widget = this.chartState.widget;
+        this.clearExtensions();
+        widget.chartReady().then(() => {
+          if (this.chartState?.widget === widget && revision === this.chartRevision) {
+            widget.activeChart().setSymbol(selectedInstrumentSymbol, () => applyExtensions(widget));
           }
-        );
-
+        });
         return;
       }
     }
 
-    const chartContainer = this.chartContainer();
-    if (!chartContainer) {
-      return;
-    }
-
     const currentTimezone = timezoneConverter.getTimezone();
-
     let chartLayout: ChartLayoutState | null = null;
-    const selectedInstrumentSymbol = SyntheticInstrumentsHelper.isSyntheticInstrument(settings.symbol) ? settings.symbol : this.toTvSymbol(settings as InstrumentKey);
-
     if (settings.chartLayout) {
       chartLayout = JSON.parse(JSON.stringify(settings.chartLayout)) as object;
       if (chartLayout?.charts?.[0]?.panes?.[0]?.sources?.[0]?.state) {
@@ -414,11 +435,12 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
       // debug
       debug: false,
       // base options
-      container: chartContainer.nativeElement,
+      container: chartContainer,
       symbol: selectedInstrumentSymbol,
       interval: (chartLayout?.charts?.[0]?.panes?.[0]?.sources?.[0]?.state?.interval ?? '1D') as ResolutionString,
       locale: this.translatorService.getActiveLang() as LanguageCode,
       library_path: this.location.prepareExternalUrl('/assets/charting_library/'),
+      custom_css_url: '../tech-chart-trading-lines.css',
       datafeed: this.techChartDatafeedService,
       // additional options
       fullscreen: false,
@@ -501,92 +523,60 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     const chartWidget = new widget(config);
     this.subscribeToChartEvents(chartWidget);
 
-    this.chartState = {
-      widget: chartWidget
-    };
+    const subscriptions = new Subscription();
+    this.chartState = {widget: chartWidget, subscriptions};
 
-    chartWidget.onChartReady(() => {
-      try {
-        this.chartState?.widget!.activeChart().dataReady(() => {
-            const extensionsContext = this.createExtensionContext(settings, theme);
-            this.positionDisplayExtension.apply(extensionsContext);
-            this.ordersDisplayExtension.apply(extensionsContext);
-            this.tradesDisplayExtension.apply(extensionsContext);
-          }
-        );
-      } catch {
-        // Ignore extension errors from the embedded chart widget.
+    chartWidget.chartReady().then(() => {
+      if (this.chartState?.widget !== chartWidget) {
+        return;
       }
+      const chart = chartWidget.activeChart();
+      chart.dataReady().then(() => applyExtensions(chartWidget));
 
       if (!deviceInfo.isMobile && (settings.panels?.headerSymbolSearch ?? true)) {
-        chartWidget.headerReady().then(() => SearchButtonHelper.create(
-          this.chartState!.widget,
-          this.instrumentSearchService,
-          this.settings$.pipe(
-            map(s => s.instrument),
-            distinctUntilChanged((prev, curr) => InstrumentEqualityComparer.equals(prev, curr)),
-            takeUntilDestroyed(this.destroyRef)
-          ),
-          theme.theme,
-          this.destroyRef
-        ));
-
-        this.initSearchShortcuts();
+        chartWidget.headerReady().then(() => {
+          if (!subscriptions.closed && (settings.panels?.header ?? true)) {
+            subscriptions.add(SearchButtonHelper.create(
+              chartWidget,
+              this.instrumentSearchService,
+              this.settings$.pipe(
+                map(s => s.instrument),
+                distinctUntilChanged((prev, curr) => InstrumentEqualityComparer.equals(prev, curr))
+              ),
+              theme.theme
+            ));
+          }
+        });
+        this.initSearchShortcuts(chartWidget, subscriptions);
       }
 
-      this.intervalChangeSub = new Subscription();
-      this.symbolChangeSub = new Subscription();
-
-      this.chartState!.widget.activeChart().onIntervalChanged()
-        .subscribe(null, this.intervalChangeCallback);
-      this.intervalChangeSub.add(() => this.chartState?.widget!.activeChart().onIntervalChanged().unsubscribe(null, this.intervalChangeCallback));
-
-      this.chartState!.widget.activeChart().onSymbolChanged()
-        .subscribe(null, this.symbolChangeCallback);
-      this.symbolChangeSub.add(() => this.chartState?.widget!.activeChart().onSymbolChanged().unsubscribe(null, this.symbolChangeCallback));
+      const interval = chart.onIntervalChanged();
+      const symbol = chart.onSymbolChanged();
+      interval.subscribe(null, this.intervalChangeCallback);
+      symbol.subscribe(null, this.symbolChangeCallback);
+      subscriptions.add(() => interval.unsubscribe(null, this.intervalChangeCallback));
+      subscriptions.add(() => symbol.unsubscribe(null, this.symbolChangeCallback));
 
       this.initFullscreenCrosshairMenuToggle();
     });
   }
 
-  private initSearchShortcuts(): void {
-    this.chartState!.widget.onShortcut("ctrl+f", () => {
-      this.instrumentSearchService.openModal({value: this.chartState!.widget.activeChart().symbol() ?? null});
+  private initSearchShortcuts(widget: IChartingLibraryWidget, subscriptions: Subscription): void {
+    widget.onShortcut(['ctrl', 70], () => {
+      this.instrumentSearchService.openModal({value: widget.activeChart().symbol() ?? null});
     });
 
-    const validKeyCodeRegExp = new RegExp('^Key[A-Z]$');
-
-    fromEvent<MouseEvent>(this.chartContainer()!.nativeElement, 'mouseenter')
-      .pipe(
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe(() => this.isChartFocused = true);
-
-    fromEvent<MouseEvent>(this.chartContainer()!.nativeElement, 'mouseleave')
-      .pipe(
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe(() => this.isChartFocused = false);
-
-    fromEvent<KeyboardEvent>(this.document.body, 'keydown')
-      .pipe(
-        takeUntilDestroyed(this.destroyRef),
-        filter((e) =>
-          this.isChartFocused &&
-          !e.ctrlKey &&
-          !e.shiftKey &&
-          !e.metaKey &&
-          !e.altKey &&
-          validKeyCodeRegExp.test(e.code)
-        ),
-        withLatestFrom(this.instrumentSearchService.isModalOpened$
-          .pipe(
-            filter(isOpened => !isOpened)
-          ))
-      )
-      .subscribe(([key]) => {
-        this.instrumentSearchService.openModal({value: key.key, needTextSelection: false});
-      });
+    const container = this.chartContainer()!.nativeElement;
+    let focused = false;
+    subscriptions.add(fromEvent(container, 'mouseenter').subscribe(() => focused = true));
+    subscriptions.add(fromEvent(container, 'mouseleave').subscribe(() => focused = false));
+    subscriptions.add(fromEvent<KeyboardEvent>(this.document.body, 'keydown').pipe(
+      filter(event => focused && !event.ctrlKey && !event.shiftKey && !event.metaKey && !event.altKey && /^Key[A-Z]$/.test(event.code)),
+      withLatestFrom(this.instrumentSearchService.isModalOpened$),
+      filter(([, opened]) => !opened)
+    ).subscribe(([key]) => {
+      this.instrumentSearchService.openModal({value: key.key, needTextSelection: false});
+    }));
   }
 
   private initFullscreenCrosshairMenuToggle(): void {
@@ -670,14 +660,19 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     this.settings$!.pipe(
       take(1),
       filter((s: ExtendedSettings) => {
-        const settingsTicker = SyntheticInstrumentsHelper.isSyntheticInstrument(s.instrument.symbol)
-          ? s.instrument.symbol
-          : this.toTvSymbol(s.instrument);
-
-        return settingsTicker !== this.chartState!.widget.activeChart().symbol();
+        const symbol = this.chartState!.widget.activeChart().symbol();
+        const key = SyntheticInstrumentsHelper.getRegularOrSyntheticInstrumentKey(symbol);
+        if (key.isSynthetic) {
+          return symbol !== s.widgetSettings.symbol;
+        }
+        return key.instrument.symbol !== s.widgetSettings.symbol
+          || key.instrument.exchange !== s.widgetSettings.exchange
+          || ((key.instrument.instrumentGroup ?? '').length > 0 && key.instrument.instrumentGroup !== s.instrument.instrumentGroup);
       })
     )
       .subscribe(settings => {
+        ++this.chartRevision;
+        this.clearExtensions();
         const chartSymbol = this.chartState!.widget.activeChart().symbol();
 
         if (SyntheticInstrumentsHelper.isSyntheticInstrument(chartSymbol)) {
@@ -737,14 +732,12 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
   }
 
   private saveChartLayout(widget: IChartingLibraryWidget): void {
-    widget.save(state => {
-      this.settingsService.updateSettings<TechChartWidgetSettings>(
-        this.guid(),
-        {
-          chartLayout: state
-        }
-      );
-    });
+    const revision = this.chartRevision;
+    widget.save().then(chartLayout => {
+      if (this.chartState?.widget === widget && this.chartRevision === revision) {
+        this.settingsService.updateSettings<TechChartWidgetSettings>(this.guid(), {chartLayout});
+      }
+    }).catch((error: unknown) => this.errorHandler.handleError(error));
   }
 
   private subscribeToChartEvent(target: IChartingLibraryWidget, event: (keyof SubscribeEventsMap), callback: SubscribeEventsMap[keyof SubscribeEventsMap]): void {
@@ -959,15 +952,5 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     } else {
       disabledSet.add(feature);
     }
-  }
-
-  private createExtensionContext(
-    settings: TechChartWidgetSettings,
-    theme: ThemeSettings): ChartContext {
-    return {
-      settings,
-      theme,
-      host: this.chartState!.widget
-    };
   }
 }

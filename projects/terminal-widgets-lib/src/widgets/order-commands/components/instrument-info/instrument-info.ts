@@ -3,19 +3,15 @@ import {
   Component,
   inject,
   input,
-  OnInit,
   output,
   ViewEncapsulation
 } from '@angular/core';
 import {
   combineLatest,
-  filter,
   map,
-  Observable,
-  shareReplay,
+  startWith,
   switchMap
-} from "rxjs";
-import {startWith} from "rxjs/operators";
+} from 'rxjs';
 import {TranslocoDirective} from '@jsverse/transloco';
 import {NzTooltipDirective} from 'ng-zorro-antd/tooltip';
 import {
@@ -26,7 +22,7 @@ import {
   AsyncPipe,
   DecimalPipe
 } from '@angular/common';
-import {toObservable} from "@angular/core/rxjs-interop";
+import {toObservable} from '@angular/core/rxjs-interop';
 import {InstrumentIcon} from '@terminal-core-lib/common/components/instrument-icon/instrument-icon';
 import {InstrumentKey} from '@terminal-core-lib/common/types/instrument.types';
 import {PortfolioKey} from '@terminal-core-lib/common/types/portfolio.types';
@@ -49,23 +45,7 @@ import {PortfolioSubscriptionsService} from '@terminal-core-lib/features/portfol
   changeDetection: ChangeDetectionStrategy.OnPush,
   encapsulation: ViewEncapsulation.None
 })
-export class InstrumentInfo implements OnInit {
-  viewData$!: Observable<{
-    instrumentKey: InstrumentKey;
-    position: { abs: number, quantity: number } | null;
-    priceData: {
-      dayOpen: number;
-      prevClose: number;
-      dayChange?: number;
-      dayChangePerPrice?: number;
-      lastPrice: number;
-      ask: number;
-      bid: number;
-      high: number;
-      low: number;
-    };
-  }>;
-
+export class InstrumentInfo {
   readonly priceSelected = output<number>();
 
   readonly qtySelected = output<number>();
@@ -74,94 +54,36 @@ export class InstrumentInfo implements OnInit {
 
   readonly currentPortfolio = input.required<PortfolioKey>();
 
-  protected readonly instrumentKeyChanges$ = toObservable(this.instrumentKey)
-    .pipe(
-      startWith(null),
-      shareReplay(1)
-    );
-
-  protected readonly currentPortfolioChanges$ = toObservable(this.currentPortfolio)
-    .pipe(
-      startWith(null),
-      shareReplay(1)
-    );
-
   private readonly quoteService = inject(QuotesService);
 
   private readonly portfolioSubscriptionsService = inject(PortfolioSubscriptionsService);
 
-  ngOnInit(): void {
-    const instrumentKey$ = this.instrumentKeyChanges$
-      .pipe(
-        filter((i): i is InstrumentKey => !!i),
-        shareReplay(1)
-      );
+  private readonly instrumentKey$ = toObservable(this.instrumentKey);
 
-    const portfolioKey$ = this.currentPortfolioChanges$
-      .pipe(
-        filter((p): p is PortfolioKey => !!p),
-        shareReplay(1)
-      );
+  protected readonly quote$ = this.instrumentKey$.pipe(
+    switchMap(instrument => this.quoteService.getQuotesSubscription(
+      instrument.symbol,
+      instrument.exchange,
+      instrument.instrumentGroup
+    ).pipe(startWith(null)))
+  );
 
-    const position$ = combineLatest(
-      [
-        instrumentKey$,
-        portfolioKey$
-      ]
-    ).pipe(
-      switchMap(([instrument, portfolio]) => this.portfolioSubscriptionsService.getInstrumentPositionSubscription(portfolio, instrument)),
-      map(p => {
-        if (p == null) {
-          return null;
-        }
+  protected readonly position$ = combineLatest([
+    this.instrumentKey$,
+    toObservable(this.currentPortfolio)
+  ]).pipe(
+    switchMap(([instrument, portfolio]) =>
+      this.portfolioSubscriptionsService.getInstrumentPositionSubscription(portfolio, instrument)
+    ),
+    map(position => {
+      if (position == null) {
+        return null;
+      }
 
-        return {
-          abs: Math.abs(p.qtyTFutureBatch),
-          quantity: p.qtyTFutureBatch
-        };
-      }),
-      startWith(null)
-    );
-
-    const priceData$ = instrumentKey$.pipe(
-      switchMap(
-        instrument => this.quoteService.getQuotesSubscription(
-          instrument.symbol,
-          instrument.exchange,
-          instrument.instrumentGroup
-        )
-      ),
-      map(quote => ({
-        dayChange: quote.change,
-        dayChangePerPrice: quote.change_percent,
-        high: quote.high_price,
-        low: quote.low_price,
-        lastPrice: quote.last_price,
-        ask: quote.ask,
-        bid: quote.bid,
-        dayOpen: (quote.open_price as number | undefined) ?? 0,
-        prevClose: (quote.prev_close_price as number | undefined) ?? 0
-      }))
-    );
-
-    this.viewData$ = combineLatest([
-      instrumentKey$,
-      position$,
-      priceData$
-    ]).pipe(
-      map(([instrumentKey, position, priceData]) => ({
-        instrumentKey,
-        position,
-        priceData
-      }))
-    );
-  }
-
-  selectPrice(price: number): void {
-    this.priceSelected.emit(price);
-  }
-
-  selectQuantity(qty: number): void {
-    this.qtySelected.emit(qty);
-  }
+      return {
+        abs: Math.abs(position.qtyTFutureBatch),
+        quantity: position.qtyTFutureBatch
+      };
+    })
+  );
 }

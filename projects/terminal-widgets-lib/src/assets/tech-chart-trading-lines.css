@@ -1,0 +1,105 @@
+/* Loaded by TradingView inside its chart iframe. */
+.ats-trading-lines, .ats-trading-prices {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 3;
+}
+.ats-trading-lines .ats-trading-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  border-top: 1px solid currentColor;
+  font: bold 9px Verdana, sans-serif;
+}
+.ats-trading-lines .order {
+  border-top: 0;
+}
+.ats-trading-lines .order::before {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 1px;
+  background: repeating-linear-gradient(to right, currentColor 0 6px, transparent 6px 12px);
+}
+.ats-trading-lines .ats-trading-line::after {
+  content: '';
+  flex: 0 1 var(--ats-marker-offset);
+}
+.ats-trading-lines .badge {
+  position: relative;
+  flex: none;
+  border-color: currentColor;
+  display: flex;
+  align-items: stretch;
+  background: var(--ats-line-background);
+  white-space: nowrap;
+}
+.ats-trading-lines .badge > * {
+  box-sizing: border-box;
+  height: 20px;
+  min-width: 20px;
+  padding: 0 5px;
+  text-align: center;
+  margin: 0;
+  border: 1px solid;
+  border-color: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 18px;
+}
+.ats-trading-lines .badge > * + * {
+  border-left: 0;
+}
+.ats-trading-lines .order .badge {
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+.ats-trading-lines .drag-handle {
+  position: relative;
+  padding-inline: 13px 6px;
+  cursor: ns-resize;
+}
+.ats-trading-lines .drag-handle::before {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 4px;
+  width: 3px;
+  height: 11px;
+  background: repeating-linear-gradient(to bottom, var(--ats-line-color) 0 1px, transparent 1px 2px);
+}
+.ats-trading-lines button {
+  cursor: pointer;
+}
+.ats-trading-lines .cancel {
+  border-color: transparent;
+  font: 14px/18px Arial, sans-serif;
+  padding-inline: 3px;
+}
+.ats-trading-prices span {
+  position: absolute;
+  left: 0;
+  padding-inline: 7px;
+  border-radius: 0 2px 2px 0;
+  transform: translateY(-50%);
+  text-align: center;
+  font: 11px/17px Arial, sans-serif;
+  color: white;
+}
+.ats-trading-prices.left span {
+  left: auto;
+  right: 0;
+  border-radius: 2px 0 0 2px;
+}
+.ats-trading-prices [hidden], .ats-trading-lines [hidden] {
+  display: none;
+}

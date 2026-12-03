@@ -1,10 +1,10 @@
 import {
   filter,
-  Observable
+  Observable,
+  skip,
+  Subscription
 } from "rxjs";
-import {takeUntilDestroyed} from "@angular/core/rxjs-interop";
 import {SyntheticInstrumentsHelper} from "./synthetic-instruments.helper";
-import {DestroyRef} from "@angular/core";
 import {IChartingLibraryWidget} from '@terminal-widgets-lib/assets/charting_library';
 import {InstrumentSearchService} from '@terminal-widgets-lib/widgets/tech-chart/services/instrument-search.service';
 import {Instrument} from '@terminal-core-lib/common/types/instrument.types';
@@ -15,9 +15,8 @@ export class SearchButtonHelper {
     chartWidget: IChartingLibraryWidget,
     instrumentSearchService: InstrumentSearchService,
     activeInstrument$: Observable<Instrument>,
-    themeType: ThemeType,
-    destroyRef: DestroyRef
-  ): void {
+    themeType: ThemeType
+  ): Subscription {
     const searchBtn = chartWidget.createButton({
       align: 'left',
       useTradingViewStyle: false
@@ -44,30 +43,25 @@ export class SearchButtonHelper {
     });
 
     const searchBtnParentEl = searchBtn.parentElement!.parentElement!;
-    searchBtnParentEl.nextElementSibling!.remove();
+    searchBtnParentEl.nextElementSibling?.remove();
     searchBtnParentEl.parentElement!.prepend(searchBtnParentEl);
 
-    instrumentSearchService.modalData$.pipe(
-      filter(i => i != null),
-      takeUntilDestroyed(destroyRef)
-    )
-      .subscribe(i => {
-          if (i == null) {
-            return;
-          }
-          chartWidget.activeChart().setSymbol(i);
-        }
-      );
+    const subscriptions = new Subscription();
+    subscriptions.add(instrumentSearchService.modalData$.pipe(
+      skip(1),
+      filter(symbol => symbol != null)
+    ).subscribe(symbol => {
+      void chartWidget.activeChart().setSymbol(symbol);
+    }));
 
-    activeInstrument$.pipe(
-      takeUntilDestroyed(destroyRef)
-    ).subscribe(instrument => {
+    subscriptions.add(activeInstrument$.subscribe(instrument => {
       const instrumentStr = SyntheticInstrumentsHelper.isSyntheticInstrument(instrument.symbol)
         ? instrument.symbol
         : instrument.shortName;
 
       searchBtn.innerText = instrumentStr;
       searchBtn.setAttribute('data-tooltip', instrumentStr);
-    });
+    }));
+    return subscriptions;
   }
 }

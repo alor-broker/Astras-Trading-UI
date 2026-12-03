@@ -13,9 +13,11 @@ import {
 } from "../../services/common-parameters.service";
 import {
   BehaviorSubject,
+  defaultIfEmpty,
   Observable,
   shareReplay,
-  take
+  take,
+  withLatestFrom
 } from "rxjs";
 import {OrderFormState} from '@terminal-widgets-lib/widgets/order-commands/types/order-form.types';
 import {OrderFormType} from "@terminal-core-lib/features/orders/services/orders-dialog-service.types";
@@ -112,17 +114,23 @@ export class OrderEditDialogWidget implements OnInit, OnDestroy {
   submit(): void {
     this.formState$.pipe(
       filter(s => !!s?.submit),
+      withLatestFrom(this.dialogParams$),
       take(1)
-    ).subscribe(s => {
+    ).subscribe(([s, params]) => {
       this.busy$.next(true);
       s?.submit?.().pipe(
         take(1),
+        defaultIfEmpty(false),
         finalize(() => this.busy$.next(false)),
-      ).subscribe(r => {
-        this.busy$.next(false);
-        if (r) {
-          this.closeDialog();
-        }
+      ).subscribe({
+        next: success => {
+          if (success) {
+            this.closeDialog();
+          } else {
+            params?.onSubmitFailed?.();
+          }
+        },
+        error: () => params?.onSubmitFailed?.()
       });
     });
   }

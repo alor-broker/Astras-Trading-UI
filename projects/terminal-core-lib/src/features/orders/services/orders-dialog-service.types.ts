@@ -23,4 +23,5 @@ export interface EditOrderDialogParams {
     hasPriceChanged?: boolean;
   };
   cancelCallback?: () => void;
+  onSubmitFailed?: () => void;
 }
