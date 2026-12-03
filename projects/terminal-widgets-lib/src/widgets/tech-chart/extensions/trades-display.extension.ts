@@ -198,6 +198,11 @@ export class TradesDisplayExtension extends BaseExtension {
     exchanges: MarketExchange[],
     translator: TranslatorFn
   ): void {
+    if (trade.targetInstrument.exchange !== context.settings.exchange
+      || trade.targetInstrument.symbol !== context.settings.symbol) {
+      return;
+    }
+
     const range = state.chart.getVisibleRange();
     const tradeTime = Math.round(trade.date.getTime() / 1000);
     if (tradeTime < range.from || tradeTime > range.to) {
