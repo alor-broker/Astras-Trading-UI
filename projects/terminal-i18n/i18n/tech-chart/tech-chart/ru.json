@@ -9,6 +9,8 @@
   "Less": "меньше",
   "MoreOrEqual": "больше или равно",
   "LessOrEqual": "меньше или равно",
+  "editOrder": "Изменить заявку",
+  "cancelOrder": "Отменить заявку",
   "position": "Поз.",
   "MOEX": "Московская биржа",
   "priceLabel": "Цена",

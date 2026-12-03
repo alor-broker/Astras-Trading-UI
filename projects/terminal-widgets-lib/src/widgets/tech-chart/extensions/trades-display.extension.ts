@@ -4,25 +4,17 @@
 } from "./base.extension";
 import {
   combineLatest,
-  Observable,
-  shareReplay,
   Subject,
   Subscription,
-  switchMap,
   take,
-  tap,
   TeardownLogic
 } from "rxjs";
 import {
   inject,
   Injectable
 } from "@angular/core";
-import {
-  debounceTime,
-  map
-} from "rxjs/operators";
+import {debounceTime} from "rxjs/operators";
 import {Trade} from '@terminal-core-lib/features/portfolios/types/trade.types';
-import {InstrumentKey} from '@terminal-core-lib/common/types/instrument.types';
 import {DASHBOARD_CONTEXT_SERVICE} from '@terminal-core-lib/features/dashboard/services/dashboard-context-service.types';
 import {PortfolioSubscriptionsService} from '@terminal-core-lib/features/portfolios/services/portfolio-subscriptions';
 import {TranslatorService} from '@terminal-core-lib/features/translations/services/translator.service';
@@ -43,21 +35,37 @@ import {ThemeSettings} from '@terminal-core-lib/features/themes/themes.types';
 import {Side} from '@terminal-core-lib/common/types/side.types';
 import {PortfolioKey} from '@terminal-core-lib/common/types/portfolio.types';
 
-interface IRemovableChartItem {
-  remove(): void;
-}
-
 class TradesState {
-  private readonly drawnTrades = new Map<string, IRemovableChartItem>();
-
+  private readonly drawings = new Map<string, EntityId | null>();
   private readonly loadedData = new Map<string, Trade>();
-
   private oldestTrade: Trade | null = null;
-
   private readonly tearDown = new Subscription();
 
-  constructor(public readonly instrument: InstrumentKey) {
-    this.tearDown.add(() => this.clear());
+  constructor(readonly chart: IChartWidgetApi) {}
+
+  async draw(id: string, create: () => Promise<EntityId>): Promise<void> {
+    if (this.drawings.has(id) || this.tearDown.closed) {
+      return;
+    }
+    this.drawings.set(id, null);
+    try {
+      const entity = await create();
+      if (this.tearDown.closed) {
+        this.removeDrawing(entity);
+      } else {
+        this.drawings.set(id, entity);
+      }
+    } catch {
+      this.drawings.delete(id);
+    }
+  }
+
+  private removeDrawing(entity: EntityId): void {
+    try {
+      this.chart.removeEntity(entity);
+    } catch {
+      // The widget may have been removed before an in-flight drawing resolved.
+    }
   }
 
   addLoadedItem(item: Trade): void {
@@ -66,14 +74,6 @@ class TradesState {
     if (!this.oldestTrade || this.oldestTrade.date.getTime() > item.date.getTime()) {
       this.oldestTrade = item;
     }
-  }
-
-  isTradeDrawn(trade: Trade): boolean {
-    return this.drawnTrades.has(trade.id);
-  }
-
-  markTradeDrawn(trade: Trade, removableItem: IRemovableChartItem): void {
-    this.drawnTrades.set(trade.id, removableItem);
   }
 
   getOldestTrade(): Trade | null {
@@ -90,19 +90,12 @@ class TradesState {
 
   destroy(): void {
     this.tearDown.unsubscribe();
-  }
-
-  clear(): void {
-    this.drawnTrades.forEach(t => {
-      try {
-        t.remove();
-      } catch { /* empty */
+    this.drawings.forEach(entity => {
+      if (entity != null) {
+        this.removeDrawing(entity);
       }
     });
-
-    this.drawnTrades.clear();
-    this.loadedData.clear();
-    this.oldestTrade = null;
+    this.drawings.clear();
   }
 
   onDestroy(teardown: TeardownLogic): void {
@@ -128,18 +121,15 @@ export class TradesDisplayExtension extends BaseExtension {
 
   private initTradesDisplaySub: Subscription | null = null;
 
-  update(context: ChartContext): void {
-    this.apply(context);
-  }
-
   destroyState(): void {
     this.initTimezoneChangeSub?.unsubscribe();
     this.initTradesDisplaySub?.unsubscribe();
     this.tradesState?.destroy();
+    this.tradesState = null;
   }
 
   apply(context: ChartContext): void {
-    this.tradesState?.destroy();
+    this.destroyState();
     if (!(context.settings.showTrades ?? false)) {
       return;
     }
@@ -149,56 +139,40 @@ export class TradesDisplayExtension extends BaseExtension {
   }
 
   private initTradesDisplay(context: ChartContext): void {
-    const settings = context.settings;
-
+    const chart = this.getChartApi(context);
     this.initTradesDisplaySub?.unsubscribe();
-    this.initTradesDisplaySub = this.getCommonData().subscribe(x => {
+    this.initTradesDisplaySub = combineLatest({
+      portfolio: this.currentDashboardService.selectedPortfolio$,
+      exchanges: this.marketService.getAllExchanges(),
+      translator: this.translatorService.getTranslator('tech-chart/tech-chart')
+    }).subscribe(({portfolio, exchanges, translator}) => {
       this.tradesState?.destroy();
-      this.tradesState = new TradesState(context.settings as InstrumentKey);
-
-      const currentPortfolio$ = this.currentDashboardService.selectedPortfolio$.pipe(
-        tap(() => this.tradesState?.clear()),
-        shareReplay(1)
-      );
-
-      // setup today trades
-      this.tradesState?.onDestroy(
-        currentPortfolio$.pipe(
-          switchMap(portfolio => this.portfolioSubscriptionsService.getTradesSubscription(portfolio.portfolio, portfolio.exchange)),
-          map(trades => trades.filter(t => t.targetInstrument.symbol === settings.symbol && t.targetInstrument.exchange === settings.exchange))
-        ).subscribe(trades => {
-          if (trades.length === 0) {
-            return;
+      const state = new TradesState(chart);
+      this.tradesState = state;
+      const draw = (trade: Trade): void => this.drawTrade(trade, state, context, exchanges, translator);
+      state.onDestroy(this.portfolioSubscriptionsService.getTradesSubscription(portfolio.portfolio, portfolio.exchange)
+        .subscribe(trades => {
+          for (const trade of trades) {
+            if (trade.targetInstrument.symbol === context.settings.symbol && trade.targetInstrument.exchange === context.settings.exchange) {
+              state.addLoadedItem(trade);
+              draw(trade);
+            }
           }
-
-          trades.forEach(trade => {
-            this.tradesState?.addLoadedItem(trade);
-            this.drawTrade(trade, context, x.exchanges, x.translator);
-          });
         })
       );
 
-      // setup history trades
-      const visibleRangeChange$ = new Subject();
-      const checkHistoryHandler = (): void => visibleRangeChange$.next({});
-
-      this.getChartApi(context).onVisibleRangeChanged()
-        .subscribe(null, checkHistoryHandler);
-
-      this.tradesState?.onDestroy(() => {
-        visibleRangeChange$.complete();
-        this.getChartApi(context).onVisibleRangeChanged().unsubscribe(null, checkHistoryHandler);
+      const rangeChanged$ = new Subject<void>();
+      const onRangeChanged = (): void => rangeChanged$.next();
+      const rangeEvents = chart.onVisibleRangeChanged();
+      rangeEvents.subscribe(null, onRangeChanged);
+      state.onDestroy(() => {
+        rangeEvents.unsubscribe(null, onRangeChanged);
+        rangeChanged$.complete();
       });
 
-      const historyFillingSub = visibleRangeChange$.pipe(
-        debounceTime(500),
-      ).subscribe(() => {
-        this.fillTradesHistoryCurrentRange(context, currentPortfolio$, x.exchanges, x.translator);
-      });
-
-      this.tradesState?.onDestroy(historyFillingSub);
-
-      this.fillTradesHistoryCurrentRange(context, currentPortfolio$, x.exchanges, x.translator);
+      const loadHistory = (): void => this.fillTradesHistoryCurrentRange(state, portfolio, context.settings.symbol, draw);
+      state.onDestroy(rangeChanged$.pipe(debounceTime(500)).subscribe(loadHistory));
+      loadHistory();
     });
   }
 
@@ -219,76 +193,32 @@ export class TradesDisplayExtension extends BaseExtension {
 
   private drawTrade(
     trade: Trade,
+    state: TradesState,
     context: ChartContext,
     exchanges: MarketExchange[],
-    translator: TranslatorFn): void {
-    if (!this.tradesState) {
+    translator: TranslatorFn
+  ): void {
+    const range = state.chart.getVisibleRange();
+    const tradeTime = Math.round(trade.date.getTime() / 1000);
+    if (tradeTime < range.from || tradeTime > range.to) {
       return;
     }
-
-    if (this.tradesState.instrument.exchange !== trade.targetInstrument.exchange
-      || this.tradesState.instrument.symbol !== trade.targetInstrument.symbol) {
-      return;
-    }
-
-    if (!(this.tradesState.isTradeDrawn(trade))) {
-      const currentVisibleRange = context.host.activeChart().getVisibleRange();
-      const tradeTime = Math.round(trade.date.getTime() / 1000);
-
-      if (tradeTime < currentVisibleRange.from || tradeTime > currentVisibleRange.to) {
-        return;
-      }
-
+    void state.draw(trade.id, () => {
       const settings = context.settings.trades ?? {
         marker: TradeDisplayMarker.Arrows,
         buyTradeColor: context.theme.themeColors.buyColorAccent,
         sellTradeColor: context.theme.themeColors.sellColorAccent,
         markerSize: 20
       };
-
-      let shapeId: EntityId | null = null;
       switch (settings.marker) {
-        case TradeDisplayMarker.Arrows: {
-          shapeId = this.drawIconsShape(
-            trade,
-            this.getChartApi(context),
-            settings,
-            {buy: 0xf30c, sell: 0xf309}
-          );
-          break;
-        }
-        case TradeDisplayMarker.Carets: {
-          shapeId = this.drawIconsShape(
-            trade,
-            this.getChartApi(context),
-            settings,
-            {buy: 0xf0d8, sell: 0xf0d7}
-          );
-          break;
-        }
-        default: {
-          shapeId = this.drawNoteShape(
-            trade,
-            exchanges,
-            this.getChartApi(context),
-            settings,
-            context.theme,
-            translator
-          );
-        }
+        case TradeDisplayMarker.Arrows:
+          return this.drawIconsShape(trade, state.chart, settings, {buy: 0xf30c, sell: 0xf309});
+        case TradeDisplayMarker.Carets:
+          return this.drawIconsShape(trade, state.chart, settings, {buy: 0xf0d8, sell: 0xf0d7});
+        default:
+          return this.drawNoteShape(trade, exchanges, state.chart, settings, context.theme, translator);
       }
-
-      if (shapeId != null) {
-        this.tradesState.markTradeDrawn(
-          trade,
-          {
-            remove: () => {
-              this.getChartApi(context).removeEntity(shapeId);
-            }
-          }
-        );
-      }
-    }
+    });
   }
 
   private drawNoteShape(
@@ -297,7 +227,7 @@ export class TradesDisplayExtension extends BaseExtension {
     chartApi: IChartWidgetApi,
     settings: TechChartTradesDisplaySettings,
     theme: ThemeSettings,
-    translator: TranslatorFn): EntityId | null {
+    translator: TranslatorFn): Promise<EntityId> {
     let chartSelectedTimezone: string | undefined = (chartApi.getTimezoneApi().getTimezone() as TimezoneInfo | undefined)?.id;
     if ((chartSelectedTimezone ?? 'exchange') === 'exchange') {
       const exchange = exchanges.find(x => x.exchange === trade.targetInstrument.exchange);
@@ -360,7 +290,7 @@ export class TradesDisplayExtension extends BaseExtension {
     chartApi: IChartWidgetApi,
     settings: TechChartTradesDisplaySettings,
     icons: { buy: number, sell: number }
-  ): EntityId | null {
+  ): Promise<EntityId> {
     const tradeTime = Math.round(trade.date.getTime() / 1000);
 
     return chartApi.createShape(
@@ -387,43 +317,30 @@ export class TradesDisplayExtension extends BaseExtension {
   }
 
   private fillTradesHistoryCurrentRange(
-    chartContext: ChartContext,
-    portfolioKey$: Observable<PortfolioKey>,
-    exchanges: MarketExchange[],
-    translator: TranslatorFn
+    state: TradesState,
+    portfolio: PortfolioKey,
+    symbol: string,
+    draw: (trade: Trade) => void
   ): void {
-    const visibleRange = this.getChartApi(chartContext).getVisibleRange();
-
+    const visibleRange = state.chart.getVisibleRange();
     let startTradeId: string | null = null;
-    const drawTrades = (): void => {
-      this.tradesState?.getTradesForRange(visibleRange.from, visibleRange.to).forEach(t => {
-        this.drawTrade(t, chartContext, exchanges, translator);
-      });
-    };
+    state.getTradesForRange(visibleRange.from, visibleRange.to).forEach(draw);
 
-    const oldestLoadedTrade = this.tradesState?.getOldestTrade();
+    const oldestLoadedTrade = state.getOldestTrade();
     if (oldestLoadedTrade) {
       if (visibleRange.from * 1000 < oldestLoadedTrade.date.getTime()) {
         startTradeId = oldestLoadedTrade.id;
       } else {
-        drawTrades();
         return;
       }
     }
 
-    portfolioKey$.pipe(
-      switchMap(p => this.tradesHistoryService.getTradesHistoryForSymbol(
-          p.exchange,
-          p.portfolio,
-          chartContext.settings.symbol,
-          {
-            from: startTradeId,
-            limit: 50
-          }
-        )
-      ),
-      take(1)
-    ).subscribe(historyTrades => {
+    state.onDestroy(this.tradesHistoryService.getTradesHistoryForSymbol(
+      portfolio.exchange,
+      portfolio.portfolio,
+      symbol,
+      {from: startTradeId, limit: 50}
+    ).pipe(take(1)).subscribe(historyTrades => {
       if (!historyTrades) {
         return;
       }
@@ -435,22 +352,14 @@ export class TradesDisplayExtension extends BaseExtension {
         }
 
         trades.forEach(trade => {
-          this.tradesState?.addLoadedItem(trade);
+          state.addLoadedItem(trade);
+          draw(trade);
         });
 
-        drawTrades();
-
-        this.fillTradesHistoryCurrentRange(chartContext, portfolioKey$, exchanges, translator);
+        if (state.getOldestTrade()?.id !== startTradeId) {
+          this.fillTradesHistoryCurrentRange(state, portfolio, symbol, draw);
+        }
       }
-    });
-  }
-
-  private getCommonData(): Observable<{ exchanges: MarketExchange[], translator: TranslatorFn }> {
-    return combineLatest({
-      exchanges: this.marketService.getAllExchanges(),
-      translator: this.translatorService.getTranslator('tech-chart/tech-chart')
-    }).pipe(
-      shareReplay({bufferSize: 1, refCount: true})
-    );
+    }));
   }
 }
