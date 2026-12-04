@@ -30,7 +30,7 @@ export class SsoCallbackPage implements OnInit {
       take(1)
     ).subscribe(result => {
       if (result) {
-        this.router.navigate(['/']);
+        this.router.navigate(['/'], {replaceUrl: true});
       }
     });
   }

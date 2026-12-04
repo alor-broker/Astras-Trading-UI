@@ -1,8 +1,11 @@
 <nz-modal
-  (nzOnCancel)="handleClose()"
+  (nzOnCancel)="isVisible.set(false)"
   *transloco="let t; scope: 'dashboard/empty-portfolios-warning-modal'"
-  [nzTitle]="t('dashboardEmptyPortfoliosWarningModal.title')"
-  [nzVisible]='atsVisible()'>
+  [nzVisible]="isVisible()">
+  <ng-template nzModalTitle>
+    {{ t('dashboardEmptyPortfoliosWarningModal.title') }}
+  </ng-template>
+
   <ng-container *nzModalContent>
     <div class="empty-portfolios-modal-content">
       <p nz-typography nzType="warning">{{ t('dashboardEmptyPortfoliosWarningModal.explanation') }}</p>
@@ -45,6 +48,6 @@
     </div>
   </ng-container>
   <div *nzModalFooter>
-    <button (click)="handleClose()" nz-button nzType="primary">{{ t('okBtnText') }}</button>
+    <button (click)="isVisible.set(false)" nz-button nzType="primary">{{ t('okBtnText') }}</button>
   </div>
 </nz-modal>
