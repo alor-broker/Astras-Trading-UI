@@ -58,6 +58,7 @@ import {
 } from 'ng-zorro-antd/drawer';
 import {InlineInstrumentSearch} from '@terminal-core-lib/features/instruments/components/inline-instrument-search/inline-instrument-search';
 import {TerminalSettingsDialog} from '@terminal-core-lib/features/terminal-settings/components/terminal-settings-dialog/terminal-settings-dialog';
+import {EmptyPortfoliosWarningModal} from '@terminal-core-lib/features/dashboard/common/components/empty-portfolios-warning-modal/empty-portfolios-warning-modal';
 
 @Component({
   selector: 'atsm-navbar',
@@ -84,7 +85,8 @@ import {TerminalSettingsDialog} from '@terminal-core-lib/features/terminal-setti
     NzMenuDividerDirective,
     NgTemplateOutlet,
     InlineInstrumentSearch,
-    TerminalSettingsDialog
+    TerminalSettingsDialog,
+    EmptyPortfoliosWarningModal
   ],
   templateUrl: './navbar.html',
   styleUrl: './navbar.less',

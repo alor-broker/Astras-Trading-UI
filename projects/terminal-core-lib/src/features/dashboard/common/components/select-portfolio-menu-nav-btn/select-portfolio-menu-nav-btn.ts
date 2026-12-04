@@ -1,10 +1,8 @@
 import {
   ChangeDetectionStrategy,
   Component,
-  DestroyRef,
   inject,
   OnInit,
-  signal,
   ViewEncapsulation
 } from '@angular/core';
 import {
@@ -39,7 +37,6 @@ import {EXTERNAL_LINKS_CONFIG} from '../../../../external-links/external-links.t
 import {PortfoliosStoreFacade} from '../../../../portfolios/store/portfolios-store-facade';
 import {mapWith} from '../../../../../common/utils/observable/map-with';
 import {PortfolioHelper} from '../../../../../common/utils/portfolio.helper';
-import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {EmptyPortfoliosWarningModal} from '@terminal-core-lib/features/dashboard/common/components/empty-portfolios-warning-modal/empty-portfolios-warning-modal';
 import {DASHBOARD_CONTEXT_SERVICE} from '../../../services/dashboard-context-service.types';
 
@@ -72,8 +69,6 @@ export class SelectPortfolioMenuNavBtn implements OnInit {
 
   protected selectedPortfolio$!: Observable<PortfolioExtended | null>;
 
-  protected readonly showEmptyPortfoliosWarning = signal(false);
-
   protected readonly searchControl = inject(FormBuilder).nonNullable.control('');
 
   protected readonly externalLinksConfig = inject(EXTERNAL_LINKS_CONFIG);
@@ -81,8 +76,6 @@ export class SelectPortfolioMenuNavBtn implements OnInit {
   private readonly dashboardContextService = inject(DASHBOARD_CONTEXT_SERVICE);
 
   private readonly portfoliosStoreFacade = inject(PortfoliosStoreFacade);
-
-  private readonly destroyRef = inject(DestroyRef);
 
   ngOnInit(): void {
     this.selectedPortfolio$ = this.dashboardContextService.selectedDashboard$.pipe(
@@ -104,18 +97,6 @@ export class SelectPortfolioMenuNavBtn implements OnInit {
       map(portfolios => PortfolioHelper.groupPortfoliosByAgreement(portfolios)),
       shareReplay(1)
     );
-
-    this.portfolios$
-      .pipe(
-        takeUntilDestroyed(this.destroyRef),
-      )
-      .subscribe(portfolios => {
-        const hasActivePortfolios = Array.from(portfolios.values()).some(p => p.length > 0);
-
-        if (!hasActivePortfolios) {
-          this.showEmptyPortfoliosWarning.set(true);
-        }
-      });
   }
 
   changePortfolio(key: PortfolioExtended): void {

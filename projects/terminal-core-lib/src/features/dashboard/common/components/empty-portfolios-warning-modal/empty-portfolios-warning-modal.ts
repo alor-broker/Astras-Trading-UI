@@ -2,17 +2,22 @@ import {
   ChangeDetectionStrategy,
   Component,
   inject,
-  model,
-  OnInit,
+  signal,
   ViewEncapsulation
 } from '@angular/core';
-import {Observable} from 'rxjs';
+import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
+import {
+  filter,
+  take
+} from 'rxjs';
 import {EXTERNAL_LINKS_CONFIG} from '../../../../external-links/external-links.types';
 import {HelpService} from '../../../../help-docs/services/help.service';
+import {PortfoliosStoreFacade} from '../../../../portfolios/store/portfolios-store-facade';
 import {
   NzModalComponent,
   NzModalContentDirective,
-  NzModalFooterDirective
+  NzModalFooterDirective,
+  NzModalTitleDirective
 } from 'ng-zorro-antd/modal';
 import {TranslocoDirective} from '@jsverse/transloco';
 import {NzTypographyComponent} from 'ng-zorro-antd/typography';
@@ -24,13 +29,13 @@ import {NzButtonComponent} from 'ng-zorro-antd/button';
   selector: 'ats-empty-portfolios-warning-modal',
   imports: [
     NzModalComponent,
+    NzModalTitleDirective,
+    NzModalContentDirective,
+    NzModalFooterDirective,
     TranslocoDirective,
     NzTypographyComponent,
-    NzModalContentDirective,
-    NzModalContentDirective,
     ExternalLink,
     AsyncPipe,
-    NzModalFooterDirective,
     NzButtonComponent
   ],
   templateUrl: './empty-portfolios-warning-modal.html',
@@ -38,24 +43,22 @@ import {NzButtonComponent} from 'ng-zorro-antd/button';
   changeDetection: ChangeDetectionStrategy.OnPush,
   encapsulation: ViewEncapsulation.None
 })
-export class EmptyPortfoliosWarningModal implements OnInit {
-  helpLink$!: Observable<string | null>;
+export class EmptyPortfoliosWarningModal {
+  protected readonly isVisible = signal(false);
 
-  readonly atsVisible = model(false);
+  protected readonly helpLink$ = inject(HelpService).getSectionHelp('main');
 
-  protected readonly externalLinksConfig = inject(EXTERNAL_LINKS_CONFIG);
+  private readonly externalLinksConfig = inject(EXTERNAL_LINKS_CONFIG);
 
-  supportLink = this.externalLinksConfig.support;
+  protected readonly supportLink = this.externalLinksConfig.support;
 
-  readonly videoTutorialLink = this.externalLinksConfig.videoTutorial;
+  protected readonly videoTutorialLink = this.externalLinksConfig.videoTutorial;
 
-  private readonly helpService = inject(HelpService);
-
-  ngOnInit(): void {
-    this.helpLink$ = this.helpService.getSectionHelp('main');
-  }
-
-  handleClose(): void {
-    this.atsVisible.set(false);
+  constructor() {
+    inject(PortfoliosStoreFacade).portfolios$.pipe(
+      filter(portfolios => portfolios.length === 0),
+      take(1),
+      takeUntilDestroyed()
+    ).subscribe(() => this.isVisible.set(true));
   }
 }
