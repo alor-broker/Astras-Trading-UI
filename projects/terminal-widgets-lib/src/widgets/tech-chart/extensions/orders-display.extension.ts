@@ -3,11 +3,13 @@
   ChartContext
 } from "./base.extension";
 import {
+  finalize,
+  merge,
   Observable,
   Subscription,
   switchMap,
   take,
-  TeardownLogic
+  tap
 } from "rxjs";
 import {
   inject,
@@ -28,8 +30,10 @@ import {PortfolioSubscriptionsService} from "@terminal-core-lib/features/portfol
 import {OrdersDialogService} from "@terminal-core-lib/features/orders/services/orders-dialog.service";
 import {TranslatorService} from "@terminal-core-lib/features/translations/services/translator.service";
 import {TranslatorFn} from '@terminal-core-lib/features/translations/services/translator-service.types';
-import {InstrumentKey} from "@terminal-core-lib/common/types/instrument.types";
-import {LineMarkerPosition} from '@terminal-widgets-lib/widgets/tech-chart/widget-settings.types';
+import {
+  LineMarkerPosition,
+  TechChartWidgetSettings
+} from '@terminal-widgets-lib/widgets/tech-chart/widget-settings.types';
 import {
   Order,
   StopOrder
@@ -46,42 +50,7 @@ import {ConditionHelper} from '@terminal-core-lib/common/utils/condition.helper'
 import {StopMarketOrderEdit} from '@terminal-core-lib/features/orders/types/edit-order.types';
 import {MathHelper} from '@terminal-core-lib/common/utils/math.helper';
 import {ConfirmableOrderCommandsService} from '@terminal-core-lib/features/orders/services/confirmable-order-commands.service';
-
-class OrdersState {
-  readonly limitOrders = new Map<string, IOrderLineAdapter>();
-
-  readonly stopOrders = new Map<string, IOrderLineAdapter>();
-
-  private readonly tearDown = new Subscription();
-
-  constructor() {
-    this.tearDown.add(() => this.clear());
-  }
-
-  destroy(): void {
-    this.tearDown.unsubscribe();
-  }
-
-  clear(): void {
-    this.clearOrders(this.limitOrders);
-    this.clearOrders(this.stopOrders);
-  }
-
-  onDestroy(teardown: TeardownLogic): void {
-    this.tearDown.add(teardown);
-  }
-
-  private clearOrders(orders: Map<string, IOrderLineAdapter>): void {
-    orders.forEach(value => {
-      try {
-        value.remove();
-      } catch { /* empty */
-      }
-    });
-
-    orders.clear();
-  }
-}
+import {ChartDrawings} from './chart-drawings';
 
 @Injectable()
 export class OrdersDisplayExtension extends BaseExtension {
@@ -95,139 +64,73 @@ export class OrdersDisplayExtension extends BaseExtension {
 
   private readonly translatorService = inject(TranslatorService);
 
-  private ordersState: OrdersState | null = null;
-
   private drawOrdersSub: Subscription | null = null;
 
   apply(context: ChartContext): void {
-    if (!(context.settings.showPosition ?? true)) {
+    this.destroyState();
+    if (!(context.settings.showOrders ?? true)) {
       return;
     }
 
-    this.drawOrdersSub?.unsubscribe();
-
-    this.drawOrdersSub = this.translatorService.getTranslator('tech-chart/tech-chart')
-      .subscribe(translator => {
-        this.ordersState?.destroy();
-        this.ordersState = new OrdersState();
-
-        this.ordersState.onDestroy(this.drawOrders(context, translator));
-      });
-  }
-
-  update(context: ChartContext): void {
-    this.apply(context);
+    const chartApi = this.getChartApi(context);
+    const markerPosition = context.settings.ordersLineMarkerPosition ?? LineMarkerPosition.Right;
+    this.drawOrdersSub = this.translatorService.getTranslator('tech-chart/tech-chart').pipe(
+      switchMap(translator => merge(
+        this.setupOrdersUpdate(chartApi, this.getLimitOrdersStream(context.settings), (order, line) => {
+          this.fillOrderBaseParameters(order, line, context.theme.themeColors, markerPosition);
+          this.fillLimitOrder(order, line, translator, context);
+        }),
+        this.setupOrdersUpdate(chartApi, this.getStopOrdersStream(context.settings), (order, line) => {
+          this.fillOrderBaseParameters(order, line, context.theme.themeColors, markerPosition);
+          this.fillStopOrder(order, line, translator, context);
+        })
+      ))
+    ).subscribe();
   }
 
   destroyState(): void {
     this.drawOrdersSub?.unsubscribe();
-    this.ordersState?.destroy();
-  }
-
-  private drawOrders(context: ChartContext, translator: TranslatorFn): TeardownLogic {
-    const tearDown = new Subscription();
-
-    const chartApi = this.getChartApi(context);
-    tearDown.add(this.setupOrdersUpdate(
-      chartApi,
-      this.getLimitOrdersStream(context.settings as InstrumentKey),
-      this.ordersState!.limitOrders,
-      (order, orderLineAdapter) => {
-        this.fillOrderBaseParameters(
-          order, orderLineAdapter,
-          context.theme.themeColors,
-          context.settings.ordersLineMarkerPosition ?? LineMarkerPosition.Right
-        );
-        this.fillLimitOrder(
-          order,
-          orderLineAdapter,
-          translator,
-          context);
-      }
-    ));
-
-    tearDown.add(this.setupOrdersUpdate(
-      chartApi,
-      this.getStopOrdersStream(context.settings as InstrumentKey),
-      this.ordersState!.stopOrders,
-      (order, orderLineAdapter) => {
-        this.fillOrderBaseParameters(
-          order,
-          orderLineAdapter,
-          context.theme.themeColors,
-          context.settings.ordersLineMarkerPosition ?? LineMarkerPosition.Right
-        );
-        this.fillStopOrder(
-          order,
-          orderLineAdapter,
-          translator,
-          context
-        );
-      }
-    ));
-
-    return tearDown;
   }
 
   private setupOrdersUpdate<T extends Order>(
     chartApi: IChartWidgetApi,
     data$: Observable<T[]>,
-    state: Map<string, IOrderLineAdapter>,
-    fillOrderLine: (order: T, orderLineAdapter: IOrderLineAdapter) => void): TeardownLogic {
-    const removeItem = (itemKey: string): void => {
-      try {
-        state.get(itemKey)?.remove();
-      } catch { /* empty */
-      }
+    fillOrderLine: (order: T, line: IOrderLineAdapter) => void
+  ): Observable<T[]> {
+    const lines = new ChartDrawings<IOrderLineAdapter>(line => line.remove());
+    return data$.pipe(
+      tap(orders => {
+        const visible = orders.filter(order => order.status === 'working' || order.status === 'rejected');
+        lines.retain(new Set(visible.map(order => order.id)));
 
-      state.delete(itemKey);
-    };
-
-    return data$.subscribe(
-      orders => {
-        Array.from(state.keys()).forEach(orderId => {
-          if (!orders.find(o => o.id === orderId)) {
-            removeItem(orderId);
+        for (const order of visible) {
+          if (!lines.hasLoaded(order.id)) {
+            void lines.set(order.id, () => chartApi.createOrderLine(), line => fillOrderLine(order, line));
           }
-        });
-
-        orders.forEach(order => {
-          const existingOrderLine = state.get(order.id);
-          if (order.status !== 'working' && order.status !== 'rejected') {
-            if (existingOrderLine) {
-              removeItem(order.id);
-            }
-
-            return;
-          }
-
-          if (!existingOrderLine) {
-            const orderLine = chartApi.createOrderLine();
-            fillOrderLine(order, orderLine);
-            state.set(order.id, orderLine);
-          }
-        });
-      }
+        }
+      }),
+      finalize(() => lines.clear())
     );
   }
 
-  private getLimitOrdersStream(instrumentKey: InstrumentKey): Observable<Order[]> {
+  private getLimitOrdersStream(instrumentKey: TechChartWidgetSettings): Observable<Order[]> {
     return this.currentDashboardService.selectedPortfolio$.pipe(
-      switchMap(portfolio => this.portfolioSubscriptionsService.getOrdersSubscription(portfolio.portfolio, portfolio.exchange)),
-      map(orders => orders.allOrders.filter(o => o.type === OrderType.Limit)),
-      debounceTime(100),
-      map(orders => orders.filter(o => o.targetInstrument.symbol === instrumentKey.symbol && o.targetInstrument.exchange === instrumentKey.exchange)),
-      startWith([])
+      switchMap(portfolio => this.portfolioSubscriptionsService.getOrdersSubscription(portfolio.portfolio, portfolio.exchange).pipe(
+        debounceTime(100),
+        map(orders => orders.allOrders.filter(o => o.type === OrderType.Limit
+          && o.targetInstrument.symbol === instrumentKey.symbol && o.targetInstrument.exchange === instrumentKey.exchange)),
+        startWith([])
+      ))
     );
   }
 
-  private getStopOrdersStream(instrumentKey: InstrumentKey): Observable<StopOrder[]> {
+  private getStopOrdersStream(instrumentKey: TechChartWidgetSettings): Observable<StopOrder[]> {
     return this.currentDashboardService.selectedPortfolio$.pipe(
-      switchMap(portfolio => this.portfolioSubscriptionsService.getStopOrdersSubscription(portfolio.portfolio, portfolio.exchange)),
-      map(orders => orders.allOrders),
-      debounceTime(100),
-      map(orders => orders.filter(o => o.targetInstrument.symbol === instrumentKey.symbol && o.targetInstrument.exchange === instrumentKey.exchange)),
-      startWith([])
+      switchMap(portfolio => this.portfolioSubscriptionsService.getStopOrdersSubscription(portfolio.portfolio, portfolio.exchange).pipe(
+        debounceTime(100),
+        map(orders => orders.allOrders.filter(o => o.targetInstrument.symbol === instrumentKey.symbol && o.targetInstrument.exchange === instrumentKey.exchange)),
+        startWith([])
+      ))
     );
   }
 

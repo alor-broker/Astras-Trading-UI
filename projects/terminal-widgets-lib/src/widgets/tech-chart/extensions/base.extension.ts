@@ -14,8 +14,6 @@ export interface ChartContext {
 export abstract class BaseExtension {
   abstract apply(context: ChartContext): void;
 
-  abstract update(context: ChartContext): void;
-
   abstract destroyState(): void;
 
   protected getChartApi(context: ChartContext): IChartWidgetApi {
