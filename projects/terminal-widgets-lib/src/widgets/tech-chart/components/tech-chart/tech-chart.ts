@@ -64,7 +64,6 @@ import {
   PlusClickParams,
   ResolutionString,
   StudyTemplateMetaInfo,
-  SubscribeEventsMap,
   TimeFrameType,
   TimeFrameValue,
   Timezone,
@@ -121,8 +120,9 @@ interface ExtendedSettings {
   instrument: Instrument;
 }
 
-interface ChartState {
-  widget: IChartingLibraryWidget;
+interface ChartState extends ChartContext {
+  ready: Promise<void>;
+  subscriptions: Subscription;
 }
 
 interface ChartLayoutState {
@@ -200,11 +200,11 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
 
   private readonly localStorageService = inject(LocalStorageService);
 
-  private readonly tradesDisplayExtension = inject(TradesDisplayExtension);
-
-  private readonly positionDisplayExtension = inject(PositionDisplayExtension);
-
-  private readonly ordersDisplayExtension = inject(OrdersDisplayExtension);
+  private readonly extensions = [
+    inject(PositionDisplayExtension),
+    inject(OrdersDisplayExtension),
+    inject(TradesDisplayExtension)
+  ];
 
   private readonly actionsContext = inject<ActionsContext>(ACTIONS_CONTEXT);
 
@@ -220,11 +220,6 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
 
   private settings$!: Observable<ExtendedSettings>;
 
-  private chartEventSubscriptions: {
-    event: (keyof SubscribeEventsMap);
-    callback: SubscribeEventsMap[keyof SubscribeEventsMap];
-  }[] = [];
-
   private lastTheme?: ThemeSettings;
 
   private lastLang?: string;
@@ -233,12 +228,6 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
 
   private translateFn!: (key: string[], params?: HashMap) => string;
 
-  private intervalChangeSub?: Subscription;
-
-  private symbolChangeSub?: Subscription;
-
-  private fullscreenChangeSub?: Subscription;
-
   private isChartFocused = false;
 
   ngOnInit(): void {
@@ -246,22 +235,29 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
   }
 
   ngOnDestroy(): void {
-    if (this.chartState) {
-      try {
-        this.clearChartEventsSubscription(this.chartState.widget);
-        this.intervalChangeSub?.unsubscribe();
-        this.symbolChangeSub?.unsubscribe();
-        this.fullscreenChangeSub?.unsubscribe();
-        this.ordersDisplayExtension.destroyState();
-        this.positionDisplayExtension.destroyState();
-        this.tradesDisplayExtension.destroyState();
-        this.chartState.widget.remove();
-      } catch {
-        // Ignore cleanup errors from the embedded chart widget.
-      }
+    this.destroyChart();
+    this.techChartDatafeedService.clear();
+  }
+
+  private destroyChart(): void {
+    if (!this.chartState) {
+      return;
     }
 
-    this.techChartDatafeedService.clear();
+    const {host, subscriptions} = this.chartState;
+    this.chartState = undefined;
+    this.extensions.forEach(extension => extension.destroyState());
+    try {
+      subscriptions.unsubscribe();
+    } catch (error) {
+      console.error(error);
+    }
+
+    try {
+      host.remove();
+    } catch {
+      // The embedded chart may already have been disposed.
+    }
   }
 
   ngAfterViewInit(): void {
@@ -366,25 +362,17 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     exchanges: MarketExchange[],
     deviceInfo: DeviceInfo,
     forceRecreate = false): void {
-    if (this.chartState) {
-      if (forceRecreate) {
-        this.intervalChangeSub?.unsubscribe();
-        this.symbolChangeSub?.unsubscribe();
-        this.fullscreenChangeSub?.unsubscribe();
-        this.chartState.widget.remove();
-      } else {
-        this.chartState.widget.activeChart().setSymbol(
-          SyntheticInstrumentsHelper.isSyntheticInstrument(settings.symbol) ? settings.symbol : this.toTvSymbol(settings as InstrumentKey),
-          () => {
-            const extensionsContext = this.createExtensionContext(settings, theme);
-            this.positionDisplayExtension.update(extensionsContext);
-            this.ordersDisplayExtension.update(extensionsContext);
-            this.tradesDisplayExtension.update(extensionsContext);
-          }
-        );
+    const selectedInstrumentSymbol = SyntheticInstrumentsHelper.isSyntheticInstrument(settings.symbol)
+      ? settings.symbol
+      : this.toTvSymbol(settings as InstrumentKey);
 
-        return;
-      }
+    if (forceRecreate) {
+      this.destroyChart();
+    } else if (this.chartState) {
+      this.extensions.forEach(extension => extension.destroyState());
+      this.chartState = {...this.chartState, settings, theme};
+      void this.applyExtensions(this.chartState, selectedInstrumentSymbol);
+      return;
     }
 
     const chartContainer = this.chartContainer();
@@ -395,7 +383,6 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     const currentTimezone = timezoneConverter.getTimezone();
 
     let chartLayout: ChartLayoutState | null = null;
-    const selectedInstrumentSymbol = SyntheticInstrumentsHelper.isSyntheticInstrument(settings.symbol) ? settings.symbol : this.toTvSymbol(settings as InstrumentKey);
 
     if (settings.chartLayout) {
       chartLayout = JSON.parse(JSON.stringify(settings.chartLayout)) as object;
@@ -499,99 +486,76 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     };
 
     const chartWidget = new widget(config);
-    this.subscribeToChartEvents(chartWidget);
-
+    const subscriptions = new Subscription();
+    this.subscribeToChartEvents(chartWidget, subscriptions);
     this.chartState = {
-      widget: chartWidget
+      host: chartWidget,
+      ready: chartWidget.chartReady(),
+      subscriptions,
+      settings,
+      theme
     };
 
-    chartWidget.onChartReady(() => {
-      try {
-        this.chartState?.widget!.activeChart().dataReady(() => {
-            const extensionsContext = this.createExtensionContext(settings, theme);
-            this.positionDisplayExtension.apply(extensionsContext);
-            this.ordersDisplayExtension.apply(extensionsContext);
-            this.tradesDisplayExtension.apply(extensionsContext);
-          }
-        );
-      } catch {
-        // Ignore extension errors from the embedded chart widget.
+    void this.chartState.ready.then(() => {
+      if (this.chartState?.host !== chartWidget) {
+        return;
       }
 
       if (!deviceInfo.isMobile && (settings.panels?.headerSymbolSearch ?? true)) {
-        chartWidget.headerReady().then(() => SearchButtonHelper.create(
-          this.chartState!.widget,
-          this.instrumentSearchService,
-          this.settings$.pipe(
-            map(s => s.instrument),
-            distinctUntilChanged((prev, curr) => InstrumentEqualityComparer.equals(prev, curr)),
-            takeUntilDestroyed(this.destroyRef)
-          ),
-          theme.theme,
-          this.destroyRef
-        ));
+        void chartWidget.headerReady().then(() => {
+          if (subscriptions.closed) {
+            return;
+          }
 
-        this.initSearchShortcuts();
+          subscriptions.add(SearchButtonHelper.create(
+            chartWidget,
+            this.instrumentSearchService,
+            this.settings$.pipe(
+              map(s => s.instrument),
+              distinctUntilChanged((prev, curr) => InstrumentEqualityComparer.equals(prev, curr))
+            ),
+            theme.theme
+          ));
+        }).catch(error => console.error(error));
+
+        this.initSearchShortcuts(chartWidget, subscriptions);
       }
 
-      this.intervalChangeSub = new Subscription();
-      this.symbolChangeSub = new Subscription();
+      const chart = chartWidget.activeChart();
+      const intervalChanged = chart.onIntervalChanged();
+      intervalChanged.subscribe(null, this.intervalChangeCallback);
+      subscriptions.add(() => intervalChanged.unsubscribe(null, this.intervalChangeCallback));
 
-      this.chartState!.widget.activeChart().onIntervalChanged()
-        .subscribe(null, this.intervalChangeCallback);
-      this.intervalChangeSub.add(() => this.chartState?.widget!.activeChart().onIntervalChanged().unsubscribe(null, this.intervalChangeCallback));
+      const symbolChanged = chart.onSymbolChanged();
+      symbolChanged.subscribe(null, this.symbolChangeCallback);
+      subscriptions.add(() => symbolChanged.unsubscribe(null, this.symbolChangeCallback));
 
-      this.chartState!.widget.activeChart().onSymbolChanged()
-        .subscribe(null, this.symbolChangeCallback);
-      this.symbolChangeSub.add(() => this.chartState?.widget!.activeChart().onSymbolChanged().unsubscribe(null, this.symbolChangeCallback));
+      this.initFullscreenCrosshairMenuToggle(subscriptions);
+    }).catch(error => console.error(error));
 
-      this.initFullscreenCrosshairMenuToggle();
-    });
+    void this.applyExtensions(this.chartState);
   }
 
-  private initSearchShortcuts(): void {
-    this.chartState!.widget.onShortcut("ctrl+f", () => {
-      this.instrumentSearchService.openModal({value: this.chartState!.widget.activeChart().symbol() ?? null});
+  private initSearchShortcuts(chartWidget: IChartingLibraryWidget, subscriptions: Subscription): void {
+    chartWidget.onShortcut(['ctrl', 'F'.charCodeAt(0)], () => {
+      this.instrumentSearchService.openModal({value: chartWidget.activeChart().symbol() ?? null});
     });
 
     const validKeyCodeRegExp = new RegExp('^Key[A-Z]$');
+    const container = this.chartContainer()!.nativeElement;
+    subscriptions.add(fromEvent<MouseEvent>(container, 'mouseenter').subscribe(() => this.isChartFocused = true));
+    subscriptions.add(fromEvent<MouseEvent>(container, 'mouseleave').subscribe(() => this.isChartFocused = false));
 
-    fromEvent<MouseEvent>(this.chartContainer()!.nativeElement, 'mouseenter')
-      .pipe(
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe(() => this.isChartFocused = true);
-
-    fromEvent<MouseEvent>(this.chartContainer()!.nativeElement, 'mouseleave')
-      .pipe(
-        takeUntilDestroyed(this.destroyRef)
-      )
-      .subscribe(() => this.isChartFocused = false);
-
-    fromEvent<KeyboardEvent>(this.document.body, 'keydown')
-      .pipe(
-        takeUntilDestroyed(this.destroyRef),
-        filter((e) =>
-          this.isChartFocused &&
-          !e.ctrlKey &&
-          !e.shiftKey &&
-          !e.metaKey &&
-          !e.altKey &&
-          validKeyCodeRegExp.test(e.code)
-        ),
-        withLatestFrom(this.instrumentSearchService.isModalOpened$
-          .pipe(
-            filter(isOpened => !isOpened)
-          ))
-      )
-      .subscribe(([key]) => {
-        this.instrumentSearchService.openModal({value: key.key, needTextSelection: false});
-      });
+    subscriptions.add(fromEvent<KeyboardEvent>(this.document.body, 'keydown').pipe(
+      filter(e => this.isChartFocused && !e.ctrlKey && !e.shiftKey && !e.metaKey && !e.altKey && validKeyCodeRegExp.test(e.code)),
+      withLatestFrom(this.instrumentSearchService.isModalOpened$),
+      filter(([, isOpened]) => !isOpened)
+    ).subscribe(([key]) => {
+      this.instrumentSearchService.openModal({value: key.key, needTextSelection: false});
+    }));
   }
 
-  private initFullscreenCrosshairMenuToggle(): void {
-    this.fullscreenChangeSub?.unsubscribe();
-
+  private initFullscreenCrosshairMenuToggle(subscriptions: Subscription): void {
     const chartFrameDocument = this.chartContainer()?.nativeElement.querySelector('iframe')?.contentDocument ?? null;
     const fullscreenDocuments = [
       this.document,
@@ -605,19 +569,17 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
       'MSFullscreenChange'
     ];
 
-    this.fullscreenChangeSub = merge(
+    subscriptions.add(merge(
       ...fullscreenDocuments.flatMap(fullscreenDocument =>
         fullscreenEvents.map(eventName => fromEvent(fullscreenDocument, eventName))
       )
-    ).pipe(
-      takeUntilDestroyed(this.destroyRef)
-    ).subscribe(() => this.syncCrosshairMenuVisibility());
+    ).subscribe(() => this.syncCrosshairMenuVisibility()));
 
     this.syncCrosshairMenuVisibility();
   }
 
   private syncCrosshairMenuVisibility(): void {
-    const chartWidget = this.chartState?.widget as FeatureToggleWidget | undefined;
+    const chartWidget = this.chartState?.host as FeatureToggleWidget | undefined;
     chartWidget?.setFeatureEnabled?.('chart_crosshair_menu' as ChartingLibraryFeatureset, !this.isChartFullscreen());
   }
 
@@ -674,11 +636,11 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
           ? s.instrument.symbol
           : this.toTvSymbol(s.instrument);
 
-        return settingsTicker !== this.chartState!.widget.activeChart().symbol();
+        return settingsTicker !== this.chartState!.host.activeChart().symbol();
       })
     )
       .subscribe(settings => {
-        const chartSymbol = this.chartState!.widget.activeChart().symbol();
+        const chartSymbol = this.chartState!.host.activeChart().symbol();
 
         if (SyntheticInstrumentsHelper.isSyntheticInstrument(chartSymbol)) {
           this.settingsService.updateSettings<TechChartWidgetSettings>(
@@ -722,51 +684,28 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     return `[${instrumentKey.exchange}:${instrumentKey.symbol}:${instrumentKey.instrumentGroup ?? ''}]`;
   }
 
-  private subscribeToChartEvents(widget: IChartingLibraryWidget): void {
-    this.subscribeToChartEvent(
-      widget,
-      'onPlusClick',
-      (params: PlusClickParams) => this.selectPrice(params.price)
-    );
+  private subscribeToChartEvents(widget: IChartingLibraryWidget, subscriptions: Subscription): void {
+    const selectPrice = (params: PlusClickParams): void => this.selectPrice(params.price);
+    widget.subscribe('onPlusClick', selectPrice);
+    subscriptions.add(() => widget.unsubscribe('onPlusClick', selectPrice));
 
-    this.subscribeToChartEvent(
-      widget,
-      'onAutoSaveNeeded',
-      () => this.saveChartLayout(widget)
-    );
+    const saveLayout = (): void => this.saveChartLayout(widget);
+    widget.subscribe('onAutoSaveNeeded', saveLayout);
+    subscriptions.add(() => widget.unsubscribe('onAutoSaveNeeded', saveLayout));
   }
 
   private saveChartLayout(widget: IChartingLibraryWidget): void {
-    widget.save(state => {
-      this.settingsService.updateSettings<TechChartWidgetSettings>(
-        this.guid(),
-        {
-          chartLayout: state
-        }
-      );
-    });
-  }
-
-  private subscribeToChartEvent(target: IChartingLibraryWidget, event: (keyof SubscribeEventsMap), callback: SubscribeEventsMap[keyof SubscribeEventsMap]): void {
-    this.chartEventSubscriptions.push({event: event, callback});
-    target.subscribe(event, callback);
-  }
-
-  private clearChartEventsSubscription(target: IChartingLibraryWidget): void {
-    this.chartEventSubscriptions.forEach(subscription => {
-      try {
-        target.unsubscribe(subscription.event, subscription.callback);
-      } catch {
-        // Ignore unsubscribe errors from the embedded chart widget.
+    void widget.save().then(state => {
+      if (this.chartState?.host === widget) {
+        this.settingsService.updateSettings<TechChartWidgetSettings>(this.guid(), {chartLayout: state});
       }
-    });
-    this.chartEventSubscriptions = [];
+    }).catch(error => console.error(error));
   }
 
   private selectPrice(price: number): void {
     if (
-      !this.chartState?.widget
-      || SyntheticInstrumentsHelper.isSyntheticInstrument(this.chartState.widget.activeChart().symbol())
+      !this.chartState?.host
+      || SyntheticInstrumentsHelper.isSyntheticInstrument(this.chartState.host.activeChart().symbol())
     ) {
       return;
     }
@@ -961,13 +900,29 @@ export class TechChart implements OnInit, OnDestroy, AfterViewInit {
     }
   }
 
-  private createExtensionContext(
-    settings: TechChartWidgetSettings,
-    theme: ThemeSettings): ChartContext {
-    return {
-      settings,
-      theme,
-      host: this.chartState!.widget
-    };
+  private async applyExtensions(state: ChartState, symbol?: string): Promise<void> {
+    try {
+      await state.ready;
+      if (this.chartState !== state) {
+        return;
+      }
+
+      const chart = state.host.activeChart();
+      if (symbol != null) {
+        const changed = await chart.setSymbol(symbol);
+        if (!changed || this.chartState !== state) {
+          return;
+        }
+      }
+
+      const ready = await chart.dataReady();
+      if (ready && this.chartState === state) {
+        this.extensions.forEach(extension => extension.apply(state));
+      }
+    } catch (error) {
+      if (this.chartState === state) {
+        console.error(error);
+      }
+    }
   }
 }
